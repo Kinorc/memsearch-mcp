@@ -363,6 +363,7 @@ def handle_pre_tool_use(payload: dict, client: str, mode: str, max_chars: int) -
 
 
 def main() -> None:
+    global MEMORY_ROOT_HOST, MEMSEARCH_BIN, WSL_DISTRO
     parser = argparse.ArgumentParser(description="memsearch-mcp deterministic lifecycle hook")
     parser.add_argument("--client", choices=["antigravity", "claude", "generic"], default="claude")
     parser.add_argument("--event", choices=["SessionStart", "PreToolUse"], required=True)
@@ -373,7 +374,17 @@ def main() -> None:
         help="For Antigravity PreToolUse: 'nudge' performs a one-shot soft gate on first edit of a file with hits.",
     )
     parser.add_argument("--max-chars", type=int, default=750)
+    parser.add_argument("--memory-root", default="", help="Override MEMSEARCH_MEMORY_ROOT.")
+    parser.add_argument("--bin", dest="bin_path", default="", help="Override MEMSEARCH_BIN.")
+    parser.add_argument("--wsl-distro", default="", help="Override MEMSEARCH_WSL_DISTRO (Windows+WSL2).")
     args = parser.parse_args()
+
+    if args.memory_root:
+        MEMORY_ROOT_HOST = os.path.abspath(os.path.expanduser(args.memory_root))
+    if args.bin_path:
+        MEMSEARCH_BIN = args.bin_path
+    if args.wsl_distro:
+        WSL_DISTRO = args.wsl_distro.strip()
 
     try:
         raw = sys.stdin.read().strip()
