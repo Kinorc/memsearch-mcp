@@ -1,8 +1,13 @@
 # `memsearch-mcp`
 
+[![CI](https://github.com/Kinorc/memsearch-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Kinorc/memsearch-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **A zero-dependency C++23 persistent binary inverted-index memory engine + 7-tool MCP server** that gives AI coding agents (**Antigravity**, **Codex**, **Grok**, **Claude Code**, **Cursor**, or any MCP client) shared, local-first, 3-tier Markdown long-term memory.
 
 Built and iterated in milliseconds with **[Rysana FTLC](https://rysana.com/ftlc)** (and fully compatible with `g++ -std=c++23` and `clang++ -std=c++23` on Linux, macOS, and Windows + WSL2).
+
+![memsearch-mcp 3-Tier Architecture](docs/architecture.jpg)
 
 ---
 
@@ -41,6 +46,8 @@ Built and iterated in milliseconds with **[Rysana FTLC](https://rysana.com/ftlc)
 | **Tier 1 (Episodic Turns)** | `YYYY-MM-DD.md` | Dense per-turn logs with immutable Turn IDs, decisions, files changed, verification | `45d` normal / `365d` critical / `14d` ephemeral |
 | **Tier 2 (Monthly Digest)** | `_DIGEST_YYYY-MM.md` | Non-destructive monthly rollup (auto-deduplicated against matching primary turns) | `120d` (`1.05×` boost) |
 | **Superseded** | `_supersessions.jsonl` | Cycle-checked append-only supersession edges (preserves raw Markdown) | `7d` (`0.45×` penalty, flagged `superseded`) |
+
+![Non-Destructive Ranking Decay and Token Efficiency](docs/decay-and-tokens.jpg)
 
 ---
 
