@@ -1,18 +1,16 @@
-# Agent Memory Engine Protocol (`memsearch-mcp`)
+# Agent Memory Engine Protocol (`memsearch-mcp` v3.1)
 
-Follow this workflow across sessions so all connected AI coding agents share fast, tiered, high-signal long-term memory.
+Follow this workflow across sessions so all connected AI coding agents share fast, tiered, high-signal long-term memory without per-turn context bloat.
 
-## 1. Project Onboarding (Tier 0 Brief)
-- At the start of work on any project, call `get_project_brief(project="<slug>", recent_turns=3)` to pull pinned architecture invariants, verified commands, active gotchas (`MEMORY.md`), and the latest active turns in a single low-token call.
+## 1. Action-Gated Recall (Do NOT Skip on Familiar Tasks)
+- **Once per project session before editing:** Call `get_project_brief(project="<slug>", recent_turns=3)` to pull Tier 0 `MEMORY.md` invariants, verified commands, active gotchas, and the latest active turns. If unsure of the project slug, call `list_projects()` first (or follow `did_you_mean` on a miss).
+- **Before editing any file you haven't opened this session:** Call `search_memory(file="<filename>", mode="index", active_only=true, limit=5, max_chars=1200)` to check file history and prior gotchas.
+- **Before retrying a failed build/test command or changing infra/config:** Search memory with `mode="index"` for the error keyword or command.
+- **Two-stage deep read:** Fetch `mode="snippet"` or `mode="section"` only for the 1–2 winning entries from `mode="index"`.
 
-## 2. Token-Efficient Recall (`search_memory`)
-- Before guessing or re-exploring past fixes, architectural decisions, or file histories, call `search_memory`:
-  - **Stage 1 (Triage):** Use `mode="index"` (cached snapshot) with narrow filters (`project`, `file`, `tags`, `from_date`, `active_only`).
-  - **Stage 2 (Deep Read):** Fetch `mode="snippet"` or `mode="section"` only for the 1–2 winning entries.
-
-## 3. Logging, Pinning, Superseding & Compaction
+## 2. Per-Turn Logging, Pinning, Superseding & Compaction
 - **After every substantive turn:** Call `log_memory` (`project`, `agent`, `title`, `summary`, `importance`, `tags`, `decisions`, `files_changed`, `verification`, `open_issues`, `next_steps`).
-- **Durable invariants / verified commands / gotchas:** Upsert into Tier 0 `MEMORY.md` with `pin_memory` using a stable `pin_id` and `source_turn_id`.
+- **Durable invariants / verified commands / gotchas:** Upsert into Tier 0 `MEMORY.md` with `pin_memory` using a stable `pin_id` and `source_turn_id` (optionally add `aliases` if the repo folder name differs from the slug).
 - **Replacing outdated decisions:** Never mutate historical daily logs; call `supersede_memory(old_id, new_id, reason)` (or pass `supersedes=[old_id]` to `log_memory`).
-- **Monthly rollups:** Run `compact_memory(project, month="YYYY-MM")` to generate/refresh `_DIGEST_YYYY-MM.md` non-destructively while keeping raw daily logs untouched.
+- **Monthly rollups:** Run `compact_memory(project, month="YYYY-MM")` to generate/refresh `_DIGEST_YYYY-MM.md` non-destructively while keeping raw daily logs intact.
 - **Signal hygiene:** Target 10–25 dense lines per turn, include exact file paths and verification results, never log secrets/tokens/raw dumps, and skip purely trivial Q&A turns.

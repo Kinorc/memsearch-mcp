@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -29,9 +31,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr char kIndexMagic[8] = {'M', 'S', 'I', 'D', 'X', '0', '0', '3'};
-constexpr uint32_t kIndexVersion = 3;
-constexpr uint32_t kTokenizerVersion = 1;
+constexpr char kIndexMagic[8] = {'M', 'S', 'I', 'D', 'X', '0', '0', '4'};
+constexpr uint32_t kIndexVersion = 4;
+constexpr uint32_t kTokenizerVersion = 2;
 constexpr uint32_t kEndianMarker = 0x01020304u;
 
 constexpr uint8_t kFieldHeading = 1u << 0;
@@ -71,6 +73,9 @@ struct Config {
     bool active_only = false;
     bool no_index = false;
     bool show_stats = false;
+    bool list_projects = false;
+    bool show_manifest = false;
+    bool max_chars_explicit = false;
     bool show_help = false;
 };
 
@@ -90,6 +95,7 @@ struct FileEntry {
     std::string rel_path;
     int64_t mtime_ns = 0;
     uint64_t size = 0;
+    uint64_t content_hash = 0;
 };
 
 struct DocMeta {
@@ -106,7 +112,8 @@ struct DocMeta {
     std::vector<std::string> tags;
     std::vector<std::string> files_mentioned;
     std::vector<std::string> supersedes;
-    std::vector<std::string> source_ids;  // for tier == Digest
+    std::vector<std::string> source_ids;       // for tier == Digest
+    std::vector<std::string> project_aliases;  // for tier == Brief
     uint32_t file_idx = 0;
     uint32_t start_line = 1;
     uint32_t end_line = 1;
@@ -114,6 +121,7 @@ struct DocMeta {
     DocTier tier = DocTier::Turn;
     Importance importance = Importance::Normal;
     bool is_superseded = false;
+    bool inline_superseded = false;
 };
 
 struct Posting {
@@ -309,8 +317,19 @@ bool is_digits(std::string_view sv) {
 }
 
 bool is_valid_date(std::string_view sv) {
-    return sv.size() == 10 && sv[4] == '-' && sv[7] == '-' && is_digits(sv.substr(0, 4)) &&
-           is_digits(sv.substr(5, 2)) && is_digits(sv.substr(8, 2));
+    if (sv.size() != 10 || sv[4] != '-' || sv[7] != '-' || !is_digits(sv.substr(0, 4)) ||
+        !is_digits(sv.substr(5, 2)) || !is_digits(sv.substr(8, 2))) {
+        return false;
+    }
+    int y = std::stoi(std::string(sv.substr(0, 4)));
+    int m = std::stoi(std::string(sv.substr(5, 2)));
+    int d = std::stoi(std::string(sv.substr(8, 2)));
+    if (y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1) return false;
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int max_d = kDays[m - 1];
+    bool leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+    if (m == 2 && leap) max_d = 29;
+    return d <= max_d;
 }
 
 std::string extract_date_prefix(std::string_view filename) {
@@ -396,6 +415,22 @@ std::string json_escape(std::string_view s) {
     return out;
 }
 
+bool fstat_fingerprint(int fd, int64_t& mtime_ns_out, uint64_t& size_out) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        return false;
+    }
+#if defined(__APPLE__)
+    mtime_ns_out = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                   static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    mtime_ns_out = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                   static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+    size_out = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+
 bool stat_fingerprint(const fs::path& p, int64_t& mtime_ns_out, uint64_t& size_out) {
     struct stat st {};
     if (::stat(p.c_str(), &st) != 0) {
@@ -411,6 +446,69 @@ bool stat_fingerprint(const fs::path& p, int64_t& mtime_ns_out, uint64_t& size_o
     size_out = static_cast<uint64_t>(st.st_size);
     return true;
 }
+
+bool hash_file_bytes(const fs::path& p, uint64_t& hash_out) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in.is_open()) return false;
+    uint64_t h = 14695981039346656037ULL;
+    char buf[8192];
+    while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
+        const auto n = static_cast<size_t>(in.gcount());
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<unsigned char>(buf[i]));
+            h *= 1099511628211ULL;
+        }
+    }
+    if (in.bad()) return false;
+    hash_out = h;
+    return true;
+}
+
+bool is_within_root(const fs::path& root_canon, const fs::path& candidate, fs::path& resolved_out) {
+    std::error_code ec;
+    fs::path resolved = fs::weakly_canonical(candidate, ec);
+    if (ec) return false;
+    auto rit = root_canon.begin();
+    auto cit = resolved.begin();
+    for (; rit != root_canon.end(); ++rit, ++cit) {
+        if (cit == resolved.end() || *rit != *cit) {
+            return false;
+        }
+    }
+    resolved_out = std::move(resolved);
+    return true;
+}
+
+struct FenceTracker {
+    bool active = false;
+    char ch = '\0';
+    size_t len = 0;
+
+    bool update(std::string_view line) {
+        size_t i = 0;
+        while (i < line.size() && i < 3 && line[i] == ' ') ++i;
+        if (i >= line.size() || (line[i] != '`' && line[i] != '~')) {
+            return active;
+        }
+        const char fc = line[i];
+        size_t cnt = 0;
+        while (i + cnt < line.size() && line[i + cnt] == fc) ++cnt;
+        if (cnt < 3) return active;
+        std::string_view rest = trim_sv(line.substr(i + cnt));
+        if (!active) {
+            // Backtick info strings cannot contain backticks in CommonMark
+            if (fc == '`' && rest.contains('`')) return false;
+            active = true;
+            ch = fc;
+            len = cnt;
+        } else if (fc == ch && cnt >= len && rest.empty()) {
+            active = false;
+            ch = '\0';
+            len = 0;
+        }
+        return active;
+    }
+};
 
 const char* tier_name(DocTier t) {
     switch (t) {
@@ -443,51 +541,96 @@ bool is_alnum_ascii(unsigned char c) {
 }
 
 bool is_ident_char(unsigned char c) {
-    return is_alnum_ascii(c) || c == '_' || c == '-' || c == '.' || c == '/';
+    return is_alnum_ascii(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == '+' || c == '#';
 }
 
-// Lightweight conservative English stemmer (words >= 5 chars).
+// Split an ASCII alphanumeric word on camelCase / PascalCase boundaries:
+// e.g. "getProjectBrief" -> ["get", "project", "brief"], "XMLParser" -> ["xml", "parser"].
+std::vector<std::string> split_camel_case(std::string_view raw) {
+    std::vector<std::string> parts;
+    if (raw.empty()) return parts;
+    size_t start = 0;
+    for (size_t i = 1; i < raw.size(); ++i) {
+        unsigned char prev = static_cast<unsigned char>(raw[i - 1]);
+        unsigned char curr = static_cast<unsigned char>(raw[i]);
+        bool prev_lower = (prev >= 'a' && prev <= 'z');
+        bool prev_digit = (prev >= '0' && prev <= '9');
+        bool curr_upper = (curr >= 'A' && curr <= 'Z');
+        bool next_lower =
+            (i + 1 < raw.size() && raw[i + 1] >= 'a' && raw[i + 1] <= 'z');
+        bool boundary = (prev_lower && curr_upper) || (prev_digit && curr_upper) ||
+                        (curr_upper && next_lower && prev >= 'A' && prev <= 'Z');
+        if (boundary && i > start) {
+            parts.push_back(ascii_lower(raw.substr(start, i - start)));
+            start = i;
+        }
+    }
+    if (start < raw.size()) {
+        parts.push_back(ascii_lower(raw.substr(start)));
+    }
+    return parts;
+}
+
+// Extract UTF-8 codepoint start byte offsets within a non-ASCII run.
+std::vector<size_t> utf8_codepoint_offsets(std::string_view s) {
+    std::vector<size_t> offs;
+    for (size_t i = 0; i < s.size();) {
+        offs.push_back(i);
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t step = 1;
+        if ((c & 0xE0) == 0xC0) step = 2;
+        else if ((c & 0xF0) == 0xE0) step = 3;
+        else if ((c & 0xF8) == 0xF0) step = 4;
+        if (i + step > s.size()) step = 1;
+        i += step;
+    }
+    offs.push_back(s.size());
+    return offs;
+}
+
+// Lightweight conservative English stemmer (avoids over-stemming short nouns).
 std::string light_stem(std::string_view tok) {
     std::string s(tok);
     if (s.size() < 5) return s;
-    auto ends = [&](std::string_view suf) {
-        return s.size() > suf.size() + 2 && s.ends_with(suf);
+    auto ends = [&](std::string_view suf, size_t min_stem) {
+        return s.size() >= suf.size() + min_stem && s.ends_with(suf);
     };
-    if (ends("ation")) {
+    if (ends("ation", 4)) {
         s.resize(s.size() - 5);
-    } else if (ends("tion")) {
+    } else if (ends("tion", 4)) {
         s.resize(s.size() - 3);
-    } else if (ends("ment")) {
+    } else if (ends("ment", 4)) {
         s.resize(s.size() - 4);
-    } else if (ends("ing")) {
+    } else if (ends("ing", 3)) {
         s.resize(s.size() - 3);
         if (s.size() >= 4 && s[s.size() - 1] == s[s.size() - 2]) {
             s.pop_back();
         }
-    } else if (ends("ied")) {
+    } else if (ends("ied", 3)) {
         s.resize(s.size() - 3);
         s.push_back('y');
-    } else if (ends("ies")) {
+    } else if (ends("ies", 3)) {
         s.resize(s.size() - 3);
         s.push_back('y');
-    } else if (ends("ed")) {
+    } else if (ends("ed", 3)) {
         s.resize(s.size() - 2);
         if (s.size() >= 4 && s[s.size() - 1] == s[s.size() - 2]) {
             s.pop_back();
         }
-    } else if (ends("es")) {
+    } else if (ends("es", 4)) {
         s.resize(s.size() - 2);
-    } else if (s.size() >= 5 && s.ends_with("s") && !s.ends_with("ss") && !s.ends_with("us")) {
+    } else if (s.size() >= 5 && s.ends_with("s") && !s.ends_with("ss") && !s.ends_with("us") &&
+               !s.ends_with("is")) {
         s.pop_back();
-    } else if (ends("er")) {
+    } else if (ends("er", 5)) {
         s.resize(s.size() - 2);
-    } else if (ends("ly")) {
+    } else if (ends("ly", 4)) {
         s.resize(s.size() - 2);
     }
     return s;
 }
 
-// Tokenize text into normalized base terms + preserved compound forms (without inflating doc_len).
+// Tokenize text into normalized base terms + camelCase parts + CJK bigrams + preserved compound forms.
 // Returns primary token count added.
 uint32_t tokenize_into_counts(std::string_view text, uint8_t field_bit, bool is_meta,
                               std::unordered_map<std::string, Posting>& local_terms) {
@@ -513,16 +656,28 @@ uint32_t tokenize_into_counts(std::string_view text, uint8_t field_bit, bool is_
 
     while (i < n) {
         unsigned char c = static_cast<unsigned char>(text[i]);
-        // UTF-8 non-ASCII token run (keeps Japanese/Unicode searchable as tokens!)
+        // UTF-8 non-ASCII token run: index full run (if <= 64B) AND overlapping 2-codepoint bigrams
+        // so partial CJK/Japanese/Unicode queries match accurately.
         if (c >= 0x80) {
             size_t start = i;
             while (i < n && static_cast<unsigned char>(text[i]) >= 0x80) {
                 ++i;
             }
-            std::string utok(text.substr(start, i - start));
-            if (utok.size() <= 64) {
-                record(utok, true);
+            std::string_view urun = text.substr(start, i - start);
+            if (urun.size() <= 64) {
+                record(std::string(urun), true);
                 ++primary_tokens;
+            }
+            auto offs = utf8_codepoint_offsets(urun);
+            if (offs.size() >= 3) {
+                // offs has (num_codepoints + 1) entries; emit overlapping 2-codepoint bigrams
+                const size_t cp_cnt = offs.size() - 1;
+                const size_t max_bigrams = std::min<size_t>(cp_cnt - 1, 48);
+                for (size_t b = 0; b < max_bigrams; ++b) {
+                    std::string bg(urun.substr(offs[b], offs[b + 2] - offs[b]));
+                    record(bg, urun.size() > 64);
+                    if (urun.size() > 64) ++primary_tokens;
+                }
             }
             continue;
         }
@@ -535,32 +690,71 @@ uint32_t tokenize_into_counts(std::string_view text, uint8_t field_bit, bool is_
             ++i;
         }
         size_t end = i;
+        // Preserve trailing ++ or # for programming tokens like c++, g++, clang++, c#, f#
         while (end > start && !is_alnum_ascii(static_cast<unsigned char>(text[end - 1]))) {
+            if (text[end - 1] == '+' && end >= start + 2 && text[end - 2] == '+') break;
+            if (text[end - 1] == '#' && end == start + 2 &&
+                is_alnum_ascii(static_cast<unsigned char>(text[start]))) {
+                break;
+            }
             --end;
         }
-        std::string compound = ascii_lower(text.substr(start, end - start));
+        std::string_view raw_compound = text.substr(start, end - start);
+        std::string compound = ascii_lower(raw_compound);
         if (compound.empty()) continue;
 
-        // Split compound into alphanumeric sub-tokens (unifies agent-hub / agent_hub / path/foo.cpp).
-        std::vector<std::string> parts;
+        // Special programming language/compiler tokens (c++, c#, f#, g++, clang++)
+        if (compound == "c++" || compound == "c#" || compound == "f#" || compound == "g++" ||
+            compound == "clang++") {
+            record(compound, true);
+            ++primary_tokens;
+            continue;
+        }
+
+        // Split compound into alphanumeric sub-tokens (preserving case first for camelCase splitting)
+        std::vector<std::string_view> raw_parts;
         size_t j = 0;
-        while (j < compound.size()) {
-            while (j < compound.size() && !is_alnum_ascii(static_cast<unsigned char>(compound[j]))) {
+        while (j < raw_compound.size()) {
+            while (j < raw_compound.size() &&
+                   !is_alnum_ascii(static_cast<unsigned char>(raw_compound[j]))) {
                 ++j;
             }
             size_t ps = j;
-            while (j < compound.size() && is_alnum_ascii(static_cast<unsigned char>(compound[j]))) {
+            while (j < raw_compound.size() &&
+                   is_alnum_ascii(static_cast<unsigned char>(raw_compound[j]))) {
                 ++j;
             }
             if (j > ps) {
-                parts.push_back(compound.substr(ps, j - ps));
+                raw_parts.push_back(raw_compound.substr(ps, j - ps));
             }
         }
 
-        if (parts.size() > 1) {
-            // Preserve compound form (e.g. "agent-hub" or "memsearch.cpp") without double-inflating doc_len.
+        auto emit_part = [&](std::string_view rp) {
+            std::string lower_rp = ascii_lower(rp);
+            auto camel_parts = split_camel_case(rp);
+            if (camel_parts.size() > 1) {
+                record(lower_rp, false);
+                for (const auto& cp : camel_parts) {
+                    record(cp, true);
+                    ++primary_tokens;
+                    std::string stem = light_stem(cp);
+                    if (stem != cp && stem.size() >= 3) {
+                        record(stem, false);
+                    }
+                }
+            } else {
+                record(lower_rp, true);
+                ++primary_tokens;
+                std::string stem = light_stem(lower_rp);
+                if (stem != lower_rp && stem.size() >= 3) {
+                    record(stem, false);
+                }
+            }
+        };
+
+        if (raw_parts.size() > 1) {
+            // Preserve compound form (e.g. "agent-hub" or "memsearch.cpp") without inflating doc_len.
             record(compound, false);
-            // Also index dash/underscore-normalized collapsed form if compound has - or _
             if (compound.contains('-') || compound.contains('_')) {
                 std::string unified = compound;
                 for (char& ch : unified) {
@@ -570,21 +764,11 @@ uint32_t tokenize_into_counts(std::string_view text, uint8_t field_bit, bool is_
                     record(unified, false);
                 }
             }
-            for (const auto& part : parts) {
-                record(part, true);
-                ++primary_tokens;
-                std::string stem = light_stem(part);
-                if (stem != part && stem.size() >= 3) {
-                    record(stem, false);
-                }
+            for (const auto& rp : raw_parts) {
+                emit_part(rp);
             }
-        } else if (parts.size() == 1) {
-            record(parts[0], true);
-            ++primary_tokens;
-            std::string stem = light_stem(parts[0]);
-            if (stem != parts[0] && stem.size() >= 3) {
-                record(stem, false);
-            }
+        } else if (raw_parts.size() == 1) {
+            emit_part(raw_parts[0]);
         }
     }
     return primary_tokens;
@@ -620,19 +804,29 @@ bool edit_distance_le_1(std::string_view a, std::string_view b) {
     return false;
 }
 
-// Extract normalized file path candidates from a line (Files Changed bullets or backticks).
+// Extract normalized file path candidates from a line (Files Changed/Touched bullets or backticks).
 void extract_files_from_line(std::string_view line, bool in_files_block,
                              std::vector<std::string>& out) {
-    auto looks_like_file = [](std::string_view cand) -> bool {
+    auto is_known_extensionless = [](std::string_view base) -> bool {
+        return base == "makefile" || base == "dockerfile" || base == "gemfile" ||
+               base == "justfile" || base == "procfile" || base == "rakefile" ||
+               base == "license" || base == "vagrantfile" || base == "jenkinsfile" ||
+               base == "brewfile" || base == "cmakelists";
+    };
+
+    auto looks_like_file = [&](std::string_view cand) -> bool {
         if (cand.size() < 3 || cand.size() > 220) return false;
         if (cand.starts_with("http://") || cand.starts_with("https://")) return false;
         if (cand.contains(' ')) return false;
         bool has_sep = cand.contains('/') || cand.contains('\\');
-        size_t dot = cand.rfind('.');
-        bool has_ext = (dot != std::string_view::npos && dot > 0 && dot + 1 < cand.size() &&
-                        cand.size() - dot <= 8);
+        size_t slash = cand.rfind('/');
+        std::string_view base = (slash == std::string_view::npos) ? cand : cand.substr(slash + 1);
+        if (is_known_extensionless(base)) return true;
+        size_t dot = base.rfind('.');
+        bool has_ext = (dot != std::string_view::npos && dot > 0 && dot + 1 < base.size() &&
+                        base.size() - dot <= 8);
         if (has_ext) {
-            std::string_view ext = cand.substr(dot + 1);
+            std::string_view ext = base.substr(dot + 1);
             for (unsigned char c : ext) {
                 if (!is_alnum_ascii(c)) {
                     has_ext = false;
@@ -671,6 +865,25 @@ void extract_files_from_line(std::string_view line, bool in_files_block,
             append_unique_str(out, std::move(cand));
         }
         pos = close + 1;
+    }
+
+    // 1b. Scan plain-text path tokens containing a path separator (e.g. src/auth.py in summaries/pins)
+    {
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+            size_t s = i;
+            while (i < line.size() && !std::isspace(static_cast<unsigned char>(line[i]))) ++i;
+            if (i > s) {
+                std::string_view tok = line.substr(s, i - s);
+                if ((tok.contains('/') || tok.contains('\\')) && !tok.contains("://")) {
+                    std::string cand = clean_candidate(tok);
+                    if (cand.contains('/') && looks_like_file(cand)) {
+                        append_unique_str(out, std::move(cand));
+                    }
+                }
+            }
+        }
     }
 
     // 2. If inside `- **Files Changed:**` bullet block, also scan first token of bullet
@@ -782,6 +995,7 @@ ParsedQuery parse_query(std::string_view raw) {
 struct FileMeta {
     std::string date;
     std::string project;
+    std::vector<std::string> aliases;
     std::vector<std::string> tags;
     DocTier tier = DocTier::Turn;
     Importance importance = Importance::Normal;
@@ -912,7 +1126,14 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
                            is_valid_date(val.substr(0, 10))) {
                     fmeta.date = val.substr(0, 10);
                 } else if (key == "project" && !val.empty()) {
-                    fmeta.project = ascii_lower(val);
+                    std::string low_p = ascii_lower(val);
+                    if (fmeta.project.empty()) {
+                        fmeta.project = low_p;
+                    } else if (low_p != fmeta.project) {
+                        append_unique_str(fmeta.aliases, low_p);
+                    }
+                } else if (key == "aliases" && !val.empty()) {
+                    parse_tag_list(val, fmeta.aliases);
                 } else if (key == "tags" && !val.empty()) {
                     parse_tag_list(val, fmeta.tags);
                 } else if (key == "tier") {
@@ -931,7 +1152,7 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
     }
 
     std::string h1_title;
-    bool in_fence = false;
+    FenceTracker fence;
     bool saw_h2 = false;
     bool in_files_block = false;
     ParsedSection current;
@@ -946,6 +1167,13 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
         if (!current.lines.empty()) {
             for (const auto& t : fmeta.tags) {
                 append_unique_str(current.meta.tags, t);
+            }
+            if (current.meta.tier == DocTier::Brief) {
+                for (const auto& al : fmeta.aliases) {
+                    if (al != current.meta.project) {
+                        append_unique_str(current.meta.project_aliases, al);
+                    }
+                }
             }
             if (current.meta.heading.empty()) {
                 current.meta.heading = !h1_title.empty() ? h1_title : fname;
@@ -983,9 +1211,9 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
         const uint32_t line_no = static_cast<uint32_t>(idx) + 1;
         std::string_view t = trim_sv(l);
 
-        if (t.starts_with("```") || t.starts_with("~~~")) {
-            in_fence = !in_fence;
-        }
+        const bool was_in_fence = fence.active;
+        fence.update(l);
+        const bool in_fence = was_in_fence || fence.active;
 
         if (!in_fence) {
             if (l.starts_with("# ") && h1_title.empty()) {
@@ -1022,7 +1250,8 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
 
         if (!in_fence) {
             std::string val;
-            if (extract_labeled_field(l, "files changed", val)) {
+            if (extract_labeled_field(l, "files changed", val) ||
+                extract_labeled_field(l, "files touched", val)) {
                 in_files_block = true;
                 if (!val.empty()) {
                     extract_files_from_line(val, true, current.meta.files_mentioned);
@@ -1071,6 +1300,7 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
                 std::string lv = ascii_lower(val);
                 if (lv.starts_with("superseded")) {
                     current.meta.is_superseded = true;
+                    current.meta.inline_superseded = true;
                 }
             } else if (extract_labeled_field(l, "supersedes", val)) {
                 parse_id_list(val, current.meta.supersedes);
@@ -1089,7 +1319,8 @@ bool parse_markdown_file(const fs::path& file_path, const std::string& rel_path,
     return true;
 }
 
-// Parse lightweight append-only `_supersessions.jsonl` (each line: {"old_id":"...","new_id":"..."}).
+// Parse lightweight append-only `_supersessions.jsonl` using a proper string-aware JSON scanner
+// so keys mentioned inside string values (e.g. "reason") cannot confuse key extraction.
 void load_supersessions_file(const fs::path& root_dir,
                              std::unordered_map<std::string, std::string>& out,
                              int64_t& mtime_ns_out, uint64_t& size_out) {
@@ -1103,30 +1334,103 @@ void load_supersessions_file(const fs::path& root_dir,
     std::ifstream in(sup_path);
     if (!in.is_open()) return;
 
-    auto extract_json_str = [](std::string_view line, std::string_view key) -> std::string {
-        std::string needle = "\"" + std::string(key) + "\"";
-        size_t pos = line.find(needle);
-        if (pos == std::string_view::npos) return {};
-        pos = line.find(':', pos + needle.size());
-        if (pos == std::string_view::npos) return {};
-        pos = line.find('"', pos + 1);
-        if (pos == std::string_view::npos) return {};
+    auto read_json_string = [](std::string_view s, size_t& pos, std::string& val_out) -> bool {
+        if (pos >= s.size() || s[pos] != '"') return false;
         ++pos;
-        std::string val;
-        while (pos < line.size() && line[pos] != '"') {
-            if (line[pos] == '\\' && pos + 1 < line.size()) {
+        val_out.clear();
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos >= s.size()) return false;
+                char esc = s[pos++];
+                switch (esc) {
+                    case '"': val_out.push_back('"'); break;
+                    case '\\': val_out.push_back('\\'); break;
+                    case '/': val_out.push_back('/'); break;
+                    case 'b': val_out.push_back('\b'); break;
+                    case 'f': val_out.push_back('\f'); break;
+                    case 'n': val_out.push_back('\n'); break;
+                    case 'r': val_out.push_back('\r'); break;
+                    case 't': val_out.push_back('\t'); break;
+                    default: val_out.push_back(esc); break;
+                }
+            } else {
+                val_out.push_back(c);
+            }
+        }
+        return false;
+    };
+
+    auto skip_ws = [](std::string_view s, size_t& pos) {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+    };
+
+    auto skip_json_value = [&](std::string_view s, size_t& pos) -> bool {
+        skip_ws(s, pos);
+        if (pos >= s.size()) return false;
+        if (s[pos] == '"') {
+            std::string dummy;
+            return read_json_string(s, pos, dummy);
+        }
+        if (s[pos] == '{' || s[pos] == '[') {
+            char open_ch = s[pos];
+            char close_ch = (open_ch == '{') ? '}' : ']';
+            int depth = 0;
+            while (pos < s.size()) {
+                if (s[pos] == '"') {
+                    std::string dummy;
+                    if (!read_json_string(s, pos, dummy)) return false;
+                    continue;
+                }
+                if (s[pos] == open_ch) ++depth;
+                else if (s[pos] == close_ch && --depth == 0) {
+                    ++pos;
+                    return true;
+                }
                 ++pos;
             }
-            val.push_back(line[pos++]);
+            return false;
         }
-        return val;
+        while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+               !std::isspace(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
+        return true;
     };
 
     std::string line;
     while (std::getline(in, line)) {
         strip_cr(line);
-        std::string old_id = extract_json_str(line, "old_id");
-        std::string new_id = extract_json_str(line, "new_id");
+        size_t pos = 0;
+        skip_ws(line, pos);
+        if (pos >= line.size() || line[pos] != '{') continue;
+        ++pos;
+
+        std::string old_id;
+        std::string new_id;
+        while (pos < line.size()) {
+            skip_ws(line, pos);
+            if (pos >= line.size() || line[pos] == '}') break;
+            if (line[pos] == ',') {
+                ++pos;
+                continue;
+            }
+            std::string key;
+            if (!read_json_string(line, pos, key)) break;
+            skip_ws(line, pos);
+            if (pos >= line.size() || line[pos] != ':') break;
+            ++pos;
+            skip_ws(line, pos);
+            if ((key == "old_id" || key == "new_id") && pos < line.size() && line[pos] == '"') {
+                std::string val;
+                if (!read_json_string(line, pos, val)) break;
+                if (key == "old_id") old_id = std::move(val);
+                else new_id = std::move(val);
+            } else {
+                if (!skip_json_value(line, pos)) break;
+            }
+        }
         if (!old_id.empty() && !new_id.empty() && old_id != new_id) {
             out[old_id] = new_id;
         }
@@ -1134,7 +1438,8 @@ void load_supersessions_file(const fs::path& root_dir,
 }
 
 void apply_supersessions(IndexData& idx) {
-    std::unordered_map<std::string, std::string> sup_map = idx.external_supersessions;
+    // External ledger takes precedence over inline declarations; inline declarations fill gaps.
+    std::unordered_map<std::string, std::string> sup_map;
     for (const auto& d : idx.docs) {
         for (const auto& old_id : d.supersedes) {
             if (!old_id.empty() && old_id != d.id) {
@@ -1142,7 +1447,14 @@ void apply_supersessions(IndexData& idx) {
             }
         }
     }
+    for (const auto& [old_id, new_id] : idx.external_supersessions) {
+        if (!old_id.empty() && !new_id.empty() && old_id != new_id) {
+            sup_map[old_id] = new_id;
+        }
+    }
     for (auto& d : idx.docs) {
+        d.is_superseded = d.inline_superseded;
+        d.superseded_by.clear();
         auto it = sup_map.find(d.id);
         if (it != sup_map.end()) {
             d.is_superseded = true;
@@ -1249,16 +1561,31 @@ fs::path compute_index_path(const fs::path& index_dir, const std::string& canoni
 
 class FileLockGuard {
    public:
-    explicit FileLockGuard(const fs::path& lock_path) {
+    explicit FileLockGuard(const fs::path& lock_path, bool shared = false) {
         fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
-        if (fd_ >= 0) {
-            (void)::flock(fd_, LOCK_EX);
+        if (fd_ < 0) return;
+        const int op = shared ? LOCK_SH : LOCK_EX;
+        while (true) {
+            if (::flock(fd_, op) == 0) {
+                locked_ = true;
+                return;
+            }
+            if (errno == EINTR) continue;
+            ::close(fd_);
+            fd_ = -1;
+            return;
         }
     }
-    ~FileLockGuard() {
+    ~FileLockGuard() { unlock(); }
+    bool is_locked() const { return locked_; }
+    void unlock() {
         if (fd_ >= 0) {
-            (void)::flock(fd_, LOCK_UN);
+            if (locked_) {
+                (void)::flock(fd_, LOCK_UN);
+                locked_ = false;
+            }
             ::close(fd_);
+            fd_ = -1;
         }
     }
     FileLockGuard(const FileLockGuard&) = delete;
@@ -1266,12 +1593,36 @@ class FileLockGuard {
 
    private:
     int fd_ = -1;
+    bool locked_ = false;
 };
+
+void cleanup_stale_tmp_files(const fs::path& idx_path) {
+    std::error_code ec;
+    const fs::path parent = idx_path.parent_path();
+    const std::string prefix = idx_path.filename().string() + ".tmp.";
+    const int64_t now_sec = current_epoch_sec();
+    for (const auto& entry : fs::directory_iterator(parent, ec)) {
+        if (ec) break;
+        std::string name = entry.path().filename().string();
+        if (!name.starts_with(prefix)) continue;
+        int64_t mtime_ns = 0;
+        uint64_t sz = 0;
+        if (stat_fingerprint(entry.path(), mtime_ns, sz)) {
+            int64_t mtime_sec = mtime_ns / 1000000000LL;
+            if (now_sec - mtime_sec > 300) {
+                std::error_code rm_ec;
+                fs::remove(entry.path(), rm_ec);
+            }
+        }
+    }
+}
 
 bool save_index(const fs::path& idx_path, const IndexData& idx) {
     std::error_code ec;
     fs::create_directories(idx_path.parent_path(), ec);
     if (ec) return false;
+
+    cleanup_stale_tmp_files(idx_path);
 
     BinaryWriter pw;
     pw.write_str(idx.root_canonical);
@@ -1285,6 +1636,7 @@ bool save_index(const fs::path& idx_path, const IndexData& idx) {
         pw.write_str(f.rel_path);
         pw.write_i64(f.mtime_ns);
         pw.write_u64(f.size);
+        pw.write_u64(f.content_hash);
     }
 
     // Docs table
@@ -1304,13 +1656,15 @@ bool save_index(const fs::path& idx_path, const IndexData& idx) {
         pw.write_str_vec(d.files_mentioned);
         pw.write_str_vec(d.supersedes);
         pw.write_str_vec(d.source_ids);
+        pw.write_str_vec(d.project_aliases);
         pw.write_u32(d.file_idx);
         pw.write_u32(d.start_line);
         pw.write_u32(d.end_line);
         pw.write_u32(d.doc_len);
         pw.write_u8(static_cast<uint8_t>(d.tier));
         pw.write_u8(static_cast<uint8_t>(d.importance));
-        pw.write_u8(d.is_superseded ? 1u : 0u);
+        uint8_t flags = (d.is_superseded ? 1u : 0u) | (d.inline_superseded ? 2u : 0u);
+        pw.write_u8(flags);
     }
 
     // External supersessions table
@@ -1343,10 +1697,18 @@ bool save_index(const fs::path& idx_path, const IndexData& idx) {
     hdr.payload_size = static_cast<uint64_t>(payload.size());
     hdr.payload_fnv1a64 = fnv1a64(payload.data(), payload.size());
 
-    fs::path tmp_path = idx_path;
-    tmp_path += ".tmp." + std::to_string(static_cast<long>(::getpid()));
-
-    int fd = ::open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    const auto ns_nonce = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    fs::path tmp_path;
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        tmp_path = idx_path;
+        tmp_path += ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
+                    std::to_string(ns_nonce + static_cast<uint64_t>(attempt));
+        fd = ::open(tmp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
     if (fd < 0) return false;
 
     auto write_all = [&](const void* ptr, size_t n) -> bool {
@@ -1354,7 +1716,11 @@ bool save_index(const fs::path& idx_path, const IndexData& idx) {
         size_t off = 0;
         while (off < n) {
             ssize_t w = ::write(fd, b + off, n - off);
-            if (w <= 0) return false;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (w == 0) return false;
             off += static_cast<size_t>(w);
         }
         return true;
@@ -1363,7 +1729,7 @@ bool save_index(const fs::path& idx_path, const IndexData& idx) {
     bool ok = write_all(&hdr, sizeof(hdr)) &&
               (payload.empty() || write_all(payload.data(), payload.size()));
     if (ok) ok = (::fsync(fd) == 0);
-    ::close(fd);
+    if (::close(fd) != 0) ok = false;
     if (!ok) {
         std::error_code rm_ec;
         fs::remove(tmp_path, rm_ec);
@@ -1420,7 +1786,7 @@ bool load_index(const fs::path& idx_path, const std::string& expected_root, Inde
     tmp.files.resize(file_cnt);
     for (uint32_t i = 0; i < file_cnt; ++i) {
         if (!r.read_str(tmp.files[i].rel_path) || !r.read_i64(tmp.files[i].mtime_ns) ||
-            !r.read_u64(tmp.files[i].size)) {
+            !r.read_u64(tmp.files[i].size) || !r.read_u64(tmp.files[i].content_hash)) {
             return false;
         }
     }
@@ -1431,21 +1797,23 @@ bool load_index(const fs::path& idx_path, const std::string& expected_root, Inde
     uint64_t total_len = 0;
     for (uint32_t i = 0; i < doc_cnt; ++i) {
         auto& d = tmp.docs[i];
-        uint8_t tier_u = 0, imp_u = 0, sup_u = 0;
+        uint8_t tier_u = 0, imp_u = 0, flags_u = 0;
         if (!r.read_str(d.id) || !r.read_str(d.rel_path) || !r.read_str(d.project) ||
             !r.read_str(d.date) || !r.read_str(d.timestamp) || !r.read_str(d.agent) ||
             !r.read_str(d.h1_title) || !r.read_str(d.heading) || !r.read_str(d.summary) ||
             !r.read_str(d.superseded_by) || !r.read_str_vec(d.tags) ||
             !r.read_str_vec(d.files_mentioned) || !r.read_str_vec(d.supersedes) ||
-            !r.read_str_vec(d.source_ids) || !r.read_u32(d.file_idx) ||
-            !r.read_u32(d.start_line) || !r.read_u32(d.end_line) || !r.read_u32(d.doc_len) ||
-            !r.read_u8(tier_u) || !r.read_u8(imp_u) || !r.read_u8(sup_u)) {
+            !r.read_str_vec(d.source_ids) || !r.read_str_vec(d.project_aliases) ||
+            !r.read_u32(d.file_idx) || !r.read_u32(d.start_line) || !r.read_u32(d.end_line) ||
+            !r.read_u32(d.doc_len) || !r.read_u8(tier_u) || !r.read_u8(imp_u) ||
+            !r.read_u8(flags_u)) {
             return false;
         }
         if (d.file_idx >= file_cnt && file_cnt > 0) return false;
         d.tier = (tier_u <= 2) ? static_cast<DocTier>(tier_u) : DocTier::Turn;
         d.importance = (imp_u <= 2) ? static_cast<Importance>(imp_u) : Importance::Normal;
-        d.is_superseded = (sup_u != 0);
+        d.is_superseded = ((flags_u & 1u) != 0);
+        d.inline_superseded = ((flags_u & 2u) != 0);
         total_len += d.doc_len;
     }
     tmp.avg_doc_len =
@@ -1494,6 +1862,20 @@ bool should_skip_filename(std::string_view name, bool include_all) {
     return false;
 }
 
+bool is_pure_meta_header_line(std::string_view line) {
+    std::string dummy;
+    return extract_labeled_field(line, "id", dummy) ||
+           extract_labeled_field(line, "timestamp", dummy) ||
+           extract_labeled_field(line, "date", dummy) ||
+           extract_labeled_field(line, "agent", dummy) ||
+           extract_labeled_field(line, "importance", dummy) ||
+           extract_labeled_field(line, "tags", dummy) ||
+           extract_labeled_field(line, "status", dummy) ||
+           extract_labeled_field(line, "supersedes", dummy) ||
+           extract_labeled_field(line, "source ids", dummy) ||
+           extract_labeled_field(line, "summary", dummy);
+}
+
 void index_parsed_section(const ParsedSection& ps, uint32_t doc_id, IndexData& idx) {
     std::unordered_map<std::string, Posting> local;
     uint32_t dlen = 0;
@@ -1507,7 +1889,11 @@ void index_parsed_section(const ParsedSection& ps, uint32_t doc_id, IndexData& i
     if (!ps.meta.summary.empty()) {
         dlen += tokenize_into_counts(ps.meta.summary, kFieldSummary, true, local);
     }
-    for (const auto& l : ps.lines) {
+    for (size_t i = 0; i < ps.lines.size(); ++i) {
+        const auto& l = ps.lines[i];
+        // Skip the H2 heading line and pure labeled metadata lines already indexed in weighted fields
+        if (i == 0 && l.starts_with("## ")) continue;
+        if (is_pure_meta_header_line(l)) continue;
         dlen += tokenize_into_counts(l, kFieldBody, false, local);
     }
 
@@ -1528,10 +1914,120 @@ void recompute_avg_doc_len(IndexData& idx) {
         (!idx.docs.empty() && total > 0) ? (static_cast<double>(total) / idx.docs.size()) : 1.0;
 }
 
+bool file_matches_prev_fingerprint(const fs::path& full_path, const FileEntry& cur,
+                                   const FileEntry& prev, int64_t last_full_sync) {
+    if (prev.mtime_ns != cur.mtime_ns || prev.size != cur.size) return false;
+    // Guard against coarse-mtime filesystems (e.g. WSL 9P ~1s granularity): if mtime is within
+    // 2 seconds of last_full_sync, verify content_hash too so same-second same-size edits re-index.
+    const int64_t mtime_sec = cur.mtime_ns / 1000000000LL;
+    if (prev.content_hash != 0 && last_full_sync > 0 &&
+        std::llabs(mtime_sec - last_full_sync) <= 2) {
+        uint64_t cur_hash = 0;
+        if (!hash_file_bytes(full_path, cur_hash) || cur_hash != prev.content_hash) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Discover indexable .md files contained strictly inside root_canon.
+void discover_markdown_files(const fs::path& root_dir, const fs::path& root_canon, bool include_all,
+                             std::vector<FileEntry>& discovered, int& walk_errors_out) {
+    discovered.clear();
+    walk_errors_out = 0;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(root_dir, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        ++walk_errors_out;
+        return;
+    }
+    fs::recursive_directory_iterator end_it;
+    while (it != end_it) {
+        const fs::path p = it->path();
+        std::error_code type_ec;
+        bool is_sym = it->is_symlink(type_ec);
+        if (type_ec) {
+            ++walk_errors_out;
+        } else {
+            fs::path resolved;
+            if (is_sym && !is_within_root(root_canon, p, resolved)) {
+                // Never follow symlinks escaping the memory root
+                if (it->is_directory(type_ec)) it.disable_recursion_pending();
+            } else {
+                bool is_dir = it->is_directory(type_ec);
+                if (type_ec) {
+                    ++walk_errors_out;
+                } else if (is_dir) {
+                    std::string dname = p.filename().string();
+                    if (!dname.empty() && dname.front() == '.') {
+                        it.disable_recursion_pending();
+                    }
+                } else if (it->is_regular_file(type_ec) && !type_ec) {
+                    std::error_code rel_ec;
+                    fs::path rel = fs::relative(p, root_dir, rel_ec);
+                    const std::string fname = p.filename().string();
+                    if (!rel_ec && ascii_lower(p.extension().string()) == ".md" &&
+                        !should_skip_filename(fname, include_all)) {
+                        if (!is_within_root(root_canon, p, resolved)) {
+                            // Contained check failed; skip
+                        } else {
+                            int64_t mtime_ns = 0;
+                            uint64_t fsize = 0;
+                            if (stat_fingerprint(p, mtime_ns, fsize)) {
+                                discovered.push_back(
+                                    FileEntry{rel.generic_string(), mtime_ns, fsize, 0});
+                            } else {
+                                ++walk_errors_out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        it.increment(ec);
+        if (ec) {
+            ++walk_errors_out;
+            ec.clear();
+        }
+    }
+    std::sort(discovered.begin(), discovered.end(),
+              [](const FileEntry& a, const FileEntry& b) { return a.rel_path < b.rel_path; });
+}
+
+// Fast shared-lock staleness probe: returns true if any file or _supersessions.jsonl changed.
+bool is_index_stale(const fs::path& root_dir, const fs::path& root_canon, bool include_all,
+                    const IndexData& prev) {
+    int64_t sup_mtime = 0;
+    uint64_t sup_size = 0;
+    (void)stat_fingerprint(root_dir / "_supersessions.jsonl", sup_mtime, sup_size);
+    if (sup_mtime != prev.sup_mtime_ns || sup_size != prev.sup_size) return true;
+
+    std::vector<FileEntry> discovered;
+    int walk_errors = 0;
+    discover_markdown_files(root_dir, root_canon, include_all, discovered, walk_errors);
+    if (walk_errors > 0 || discovered.size() != prev.files.size()) return true;
+
+    std::unordered_map<std::string, uint32_t> prev_map;
+    prev_map.reserve(prev.files.size());
+    for (uint32_t i = 0; i < prev.files.size(); ++i) {
+        prev_map[prev.files[i].rel_path] = i;
+    }
+    for (const auto& fe : discovered) {
+        auto it = prev_map.find(fe.rel_path);
+        if (it == prev_map.end()) return true;
+        if (!file_matches_prev_fingerprint(root_dir / fe.rel_path, fe, prev.files[it->second],
+                                           prev.last_full_sync)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Rebuild index cleanly by reusing unchanged docs/postings from `prev` (if any) and re-parsing changed files.
-void sync_index(const fs::path& root_dir, const std::string& canonical_root, bool include_all,
-                const IndexData* prev, IndexData& out, int& scanned_files_out,
-                int& skipped_errors_out, bool& dirty_out) {
+// Never poisons out.files with a failed read; preserves prior snapshot on transient errors.
+void sync_index(const fs::path& root_dir, const fs::path& root_canon,
+                const std::string& canonical_root, bool include_all, const IndexData* prev,
+                IndexData& out, int& scanned_files_out, int& skipped_errors_out, bool& dirty_out) {
     out = IndexData{};
     out.root_canonical = canonical_root;
     out.last_full_sync = current_epoch_sec();
@@ -1539,50 +2035,10 @@ void sync_index(const fs::path& root_dir, const std::string& canonical_root, boo
     skipped_errors_out = 0;
     dirty_out = (prev == nullptr);
 
-    // 1. Discover current .md files via stat-only walk
     std::vector<FileEntry> discovered;
-    std::error_code ec;
-    fs::recursive_directory_iterator it(root_dir, fs::directory_options::skip_permission_denied, ec);
-    if (!ec) {
-        fs::recursive_directory_iterator end_it;
-        while (it != end_it) {
-            const fs::path p = it->path();
-            std::error_code rel_ec;
-            fs::path rel = fs::relative(p, root_dir, rel_ec);
-            if (!rel_ec) {
-                std::error_code type_ec;
-                bool is_dir = it->is_directory(type_ec);
-                if (type_ec) {
-                    ++skipped_errors_out;
-                } else if (is_dir) {
-                    std::string dname = p.filename().string();
-                    if (!dname.empty() && dname.front() == '.') {
-                        it.disable_recursion_pending();
-                    }
-                } else if (it->is_regular_file(type_ec) && !type_ec) {
-                    const std::string fname = p.filename().string();
-                    if (ascii_lower(p.extension().string()) == ".md" &&
-                        !should_skip_filename(fname, include_all)) {
-                        int64_t mtime_ns = 0;
-                        uint64_t fsize = 0;
-                        if (stat_fingerprint(p, mtime_ns, fsize)) {
-                            discovered.push_back(FileEntry{rel.generic_string(), mtime_ns, fsize});
-                        } else {
-                            ++skipped_errors_out;
-                        }
-                    }
-                }
-            }
-            it.increment(ec);
-            if (ec) {
-                ++skipped_errors_out;
-                ec.clear();
-            }
-        }
-    }
-
-    std::sort(discovered.begin(), discovered.end(),
-              [](const FileEntry& a, const FileEntry& b) { return a.rel_path < b.rel_path; });
+    int walk_errors = 0;
+    discover_markdown_files(root_dir, root_canon, include_all, discovered, walk_errors);
+    skipped_errors_out += walk_errors;
 
     // Load _supersessions.jsonl
     load_supersessions_file(root_dir, out.external_supersessions, out.sup_mtime_ns, out.sup_size);
@@ -1590,12 +2046,14 @@ void sync_index(const fs::path& root_dir, const std::string& canonical_root, boo
         dirty_out = true;
     }
 
-    // Build lookup of previous unchanged files
+    // Build lookup of previous files
     std::unordered_map<std::string, uint32_t> prev_file_map;
     std::vector<std::vector<uint32_t>> prev_docs_by_file;
+    std::vector<int32_t> prev_doc_to_new_doc;
     if (prev) {
         prev_file_map.reserve(prev->files.size());
         prev_docs_by_file.resize(prev->files.size());
+        prev_doc_to_new_doc.assign(prev->docs.size(), -1);
         for (uint32_t i = 0; i < prev->files.size(); ++i) {
             prev_file_map[prev->files[i].rel_path] = i;
         }
@@ -1604,46 +2062,60 @@ void sync_index(const fs::path& root_dir, const std::string& canonical_root, boo
                 prev_docs_by_file[prev->docs[di].file_idx].push_back(di);
             }
         }
-    }
-
-    // Check if any file was added/removed/changed
-    std::vector<bool> file_unchanged(discovered.size(), false);
-    std::vector<int32_t> prev_doc_to_new_doc;
-    if (prev) {
-        prev_doc_to_new_doc.assign(prev->docs.size(), -1);
         if (discovered.size() != prev->files.size()) dirty_out = true;
     }
 
-    out.files = discovered;
-    for (uint32_t fi = 0; fi < discovered.size(); ++fi) {
-        const auto& fe = discovered[fi];
-        bool unchanged = false;
+    auto reuse_prev_file = [&](uint32_t prev_fi) {
+        uint32_t new_fi = static_cast<uint32_t>(out.files.size());
+        out.files.push_back(prev->files[prev_fi]);
+        for (uint32_t old_di : prev_docs_by_file[prev_fi]) {
+            uint32_t new_di = static_cast<uint32_t>(out.docs.size());
+            DocMeta dm = prev->docs[old_di];
+            dm.file_idx = new_fi;
+            dm.is_superseded = dm.inline_superseded;
+            dm.superseded_by.clear();
+            out.docs.push_back(std::move(dm));
+            prev_doc_to_new_doc[old_di] = static_cast<int32_t>(new_di);
+        }
+    };
+
+    std::unordered_set<std::string> seen_rel;
+    seen_rel.reserve(discovered.size());
+
+    for (const auto& fe : discovered) {
+        seen_rel.insert(fe.rel_path);
+        fs::path full = root_dir / fe.rel_path;
+        bool reused = false;
+        uint32_t prev_fi_match = 0;
+        bool had_prev_file = false;
         if (prev) {
             auto fit = prev_file_map.find(fe.rel_path);
             if (fit != prev_file_map.end()) {
-                const auto& pfe = prev->files[fit->second];
-                if (pfe.mtime_ns == fe.mtime_ns && pfe.size == fe.size) {
-                    unchanged = true;
-                    file_unchanged[fi] = true;
-                    for (uint32_t old_di : prev_docs_by_file[fit->second]) {
-                        uint32_t new_di = static_cast<uint32_t>(out.docs.size());
-                        DocMeta dm = prev->docs[old_di];
-                        dm.file_idx = fi;
-                        dm.is_superseded = false;
-                        dm.superseded_by.clear();
-                        out.docs.push_back(std::move(dm));
-                        prev_doc_to_new_doc[old_di] = static_cast<int32_t>(new_di);
-                    }
+                had_prev_file = true;
+                prev_fi_match = fit->second;
+                if (file_matches_prev_fingerprint(full, fe, prev->files[prev_fi_match],
+                                                  prev->last_full_sync)) {
+                    reuse_prev_file(prev_fi_match);
+                    reused = true;
                 }
             }
         }
-        if (!unchanged) {
+        if (!reused) {
             dirty_out = true;
-            fs::path full = root_dir / fe.rel_path;
             std::vector<ParsedSection> secs;
-            if (!parse_markdown_file(full, fe.rel_path, fi, secs)) {
+            uint64_t chash = 0;
+            uint32_t candidate_fi = static_cast<uint32_t>(out.files.size());
+            if (!parse_markdown_file(full, fe.rel_path, candidate_fi, secs) ||
+                !hash_file_bytes(full, chash)) {
                 ++skipped_errors_out;
+                // Do NOT record a poisoned fingerprint; preserve prior valid snapshot if available
+                if (prev && had_prev_file) {
+                    reuse_prev_file(prev_fi_match);
+                }
             } else {
+                FileEntry stored = fe;
+                stored.content_hash = chash;
+                out.files.push_back(std::move(stored));
                 ++scanned_files_out;
                 for (const auto& ps : secs) {
                     uint32_t new_di = static_cast<uint32_t>(out.docs.size());
@@ -1653,7 +2125,18 @@ void sync_index(const fs::path& root_dir, const std::string& canonical_root, boo
         }
     }
 
-    // Carry over postings for unchanged docs from prev
+    // If traversal had errors, preserve previously indexed files that still exist on disk
+    if (prev && walk_errors > 0) {
+        for (uint32_t pfi = 0; pfi < prev->files.size(); ++pfi) {
+            if (seen_rel.contains(prev->files[pfi].rel_path)) continue;
+            std::error_code ex_ec;
+            if (fs::exists(root_dir / prev->files[pfi].rel_path, ex_ec) && !ex_ec) {
+                reuse_prev_file(pfi);
+            }
+        }
+    }
+
+    // Carry over postings for unchanged/preserved docs from prev
     if (prev) {
         for (const auto& [term, plist] : prev->postings) {
             for (const auto& p : plist) {
@@ -1677,27 +2160,33 @@ void sync_index(const fs::path& root_dir, const std::string& canonical_root, boo
 }
 
 // Incrementally update a single relative file path inside an existing IndexData.
-bool update_single_file_in_index(const fs::path& root_dir, const std::string& rel_path_raw,
-                                 bool include_all, IndexData& idx) {
-    std::string rel_path = normalize_slashes_lower(rel_path_raw);
-    // Preserve exact case from actual relative path if possible
-    fs::path candidate = root_dir / rel_path_raw;
-    std::error_code ec;
-    fs::path actual_rel = fs::relative(candidate, root_dir, ec);
-    std::string clean_rel = ec ? rel_path_raw : actual_rel.generic_string();
-    for (char& ch : clean_rel) {
+// Enforces root containment and exact case-preserving relative path identity.
+bool update_single_file_in_index(const fs::path& root_dir, const fs::path& root_canon,
+                                 const std::string& rel_path_raw, bool include_all,
+                                 IndexData& idx) {
+    std::string norm_input = rel_path_raw;
+    for (char& ch : norm_input) {
         if (ch == '\\') ch = '/';
+    }
+    fs::path candidate = root_dir / fs::path(norm_input);
+    fs::path resolved;
+    if (!is_within_root(root_canon, candidate, resolved)) {
+        return false;
+    }
+
+    std::error_code ec;
+    fs::path actual_rel = fs::relative(resolved, root_canon, ec);
+    if (ec) return false;
+    std::string clean_rel = actual_rel.generic_string();
+    if (clean_rel.empty() || clean_rel == "." || clean_rel.starts_with("..")) {
+        return false;
     }
 
     // Also refresh _supersessions.jsonl whenever updating
     load_supersessions_file(root_dir, idx.external_supersessions, idx.sup_mtime_ns, idx.sup_size);
 
     // Check if the updated file is _supersessions.jsonl itself
-    if (ascii_lower(clean_rel) == "_supersessions.jsonl") {
-        for (auto& d : idx.docs) {
-            d.is_superseded = false;
-            d.superseded_by.clear();
-        }
+    if (clean_rel == "_supersessions.jsonl") {
         apply_supersessions(idx);
         return true;
     }
@@ -1719,7 +2208,7 @@ bool update_single_file_in_index(const fs::path& root_dir, const std::string& re
     }
 
     for (uint32_t fi = 0; fi < idx.files.size(); ++fi) {
-        if (ascii_lower(idx.files[fi].rel_path) == rel_path) {
+        if (idx.files[fi].rel_path == clean_rel) {
             continue;  // Will re-add below if it still exists
         }
         uint32_t new_fi = static_cast<uint32_t>(next.files.size());
@@ -1728,7 +2217,7 @@ bool update_single_file_in_index(const fs::path& root_dir, const std::string& re
             uint32_t new_di = static_cast<uint32_t>(next.docs.size());
             DocMeta dm = idx.docs[old_di];
             dm.file_idx = new_fi;
-            dm.is_superseded = false;
+            dm.is_superseded = dm.inline_superseded;
             dm.superseded_by.clear();
             next.docs.push_back(std::move(dm));
             old_to_new[old_di] = static_cast<int32_t>(new_di);
@@ -1746,20 +2235,21 @@ bool update_single_file_in_index(const fs::path& root_dir, const std::string& re
         }
     }
 
-    // Parse & insert updated file if it exists and is an indexable .md file
-    fs::path full = root_dir / clean_rel;
+    // Parse & insert updated file if it exists and is an indexable .md file inside root
     int64_t mtime_ns = 0;
     uint64_t fsize = 0;
-    if (fs::is_regular_file(full, ec) && !ec &&
-        ascii_lower(full.extension().string()) == ".md" &&
-        !should_skip_filename(full.filename().string(), include_all) &&
-        stat_fingerprint(full, mtime_ns, fsize)) {
-        uint32_t new_fi = static_cast<uint32_t>(next.files.size());
-        next.files.push_back(FileEntry{clean_rel, mtime_ns, fsize});
+    if (fs::is_regular_file(resolved, ec) && !ec &&
+        ascii_lower(resolved.extension().string()) == ".md" &&
+        !should_skip_filename(resolved.filename().string(), include_all) &&
+        stat_fingerprint(resolved, mtime_ns, fsize)) {
+        uint64_t chash = 0;
         std::vector<ParsedSection> secs;
-        if (!parse_markdown_file(full, clean_rel, new_fi, secs)) {
+        uint32_t new_fi = static_cast<uint32_t>(next.files.size());
+        if (!parse_markdown_file(resolved, clean_rel, new_fi, secs) ||
+            !hash_file_bytes(resolved, chash)) {
             return false;
         }
+        next.files.push_back(FileEntry{clean_rel, mtime_ns, fsize, chash});
         for (const auto& ps : secs) {
             uint32_t new_di = static_cast<uint32_t>(next.docs.size());
             index_parsed_section(ps, new_di, next);
@@ -1774,11 +2264,87 @@ bool update_single_file_in_index(const fs::path& root_dir, const std::string& re
 
 // ------------------------- Query Execution & BM25 + Decay -------------------------
 
-bool doc_matches_filters(const DocMeta& d, const Config& cfg) {
-    if (!cfg.project_filter.empty() && d.project != cfg.project_filter) return false;
+// Build alias -> canonical project slug map from all Brief docs.
+std::unordered_map<std::string, std::string> build_project_alias_map(const IndexData& idx) {
+    std::unordered_map<std::string, std::string> aliases;
+    for (const auto& d : idx.docs) {
+        if (d.tier == DocTier::Brief && !d.project.empty()) {
+            for (const auto& al : d.project_aliases) {
+                if (!al.empty() && al != d.project) {
+                    aliases[al] = d.project;
+                }
+            }
+        }
+    }
+    return aliases;
+}
+
+std::string resolve_project_slug(const std::string& raw,
+                                 const std::unordered_map<std::string, std::string>& alias_map) {
+    if (raw.empty()) return {};
+    auto it = alias_map.find(raw);
+    return (it != alias_map.end()) ? it->second : raw;
+}
+
+// Path-boundary aware file matching:
+// - Basename query ("auth.py") matches exact "auth.py" or ".../auth.py" (never "oauth.py" or "auth.pyi").
+// - Relative path query ("src/auth/client.ts") matches on "/" segment boundaries.
+bool file_path_matches(std::string_view fp_raw, std::string_view needle_raw) {
+    std::string fp = normalize_slashes_lower(fp_raw);
+    std::string needle = normalize_slashes_lower(needle_raw);
+    while (fp.starts_with("./")) fp.erase(0, 2);
+    while (needle.starts_with("./")) needle.erase(0, 2);
+    while (!needle.empty() && needle.back() == '/') needle.pop_back();
+    if (needle.empty() || fp.empty()) return false;
+
+    if (!needle.contains('/')) {
+        if (fp == needle) return true;
+        if (fp.size() > needle.size() && fp.ends_with(needle) &&
+            fp[fp.size() - needle.size() - 1] == '/') {
+            return true;
+        }
+        return false;
+    }
+
+    if (fp == needle) return true;
+    if (fp.size() > needle.size() && fp.ends_with(needle) &&
+        fp[fp.size() - needle.size() - 1] == '/') {
+        return true;
+    }
+    if (fp.starts_with(needle + "/")) return true;
+    if (fp.contains("/" + needle + "/")) return true;
+    return false;
+}
+
+// Exact-token agent match: "assistant (co-authors: codex)" -> matches "assistant" or "codex",
+// never matches arbitrary substrings like "al" or "ex".
+bool agent_matches(std::string_view doc_agent, std::string_view filter_lower) {
+    if (filter_lower.empty()) return true;
+    size_t i = 0;
+    const size_t n = doc_agent.size();
+    while (i < n) {
+        while (i < n && !is_alnum_ascii(static_cast<unsigned char>(doc_agent[i])) &&
+               doc_agent[i] != '-' && doc_agent[i] != '_') {
+            ++i;
+        }
+        size_t s = i;
+        while (i < n && (is_alnum_ascii(static_cast<unsigned char>(doc_agent[i])) ||
+                         doc_agent[i] == '-' || doc_agent[i] == '_')) {
+            ++i;
+        }
+        if (i > s && ascii_lower(doc_agent.substr(s, i - s)) == filter_lower) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool doc_matches_filters(const DocMeta& d, const Config& cfg,
+                         const std::string& resolved_project_filter) {
+    if (!resolved_project_filter.empty() && d.project != resolved_project_filter) return false;
     if (!cfg.from_date.empty() && (d.date.empty() || d.date < cfg.from_date)) return false;
     if (!cfg.to_date.empty() && (d.date.empty() || d.date > cfg.to_date)) return false;
-    if (!cfg.agent_filter.empty() && !d.agent.contains(cfg.agent_filter)) return false;
+    if (!cfg.agent_filter.empty() && !agent_matches(d.agent, cfg.agent_filter)) return false;
     if (!cfg.tier_filter.empty() && cfg.tier_filter != tier_name(d.tier)) return false;
     if (!cfg.importance_filter.empty() && cfg.importance_filter != importance_name(d.importance)) {
         return false;
@@ -1793,29 +2359,42 @@ bool doc_matches_filters(const DocMeta& d, const Config& cfg) {
         std::string needle = normalize_slashes_lower(cfg.file_filter);
         bool matched_file = false;
         for (const auto& fp : d.files_mentioned) {
-            if (fp.contains(needle)) {
+            if (file_path_matches(fp, needle)) {
                 matched_file = true;
                 break;
             }
         }
-        if (!matched_file && !normalize_slashes_lower(d.rel_path).contains(needle)) {
-            return false;
+        // Only match the memory markdown file's own rel_path if caller explicitly asked for a .md file
+        if (!matched_file && needle.ends_with(".md") && file_path_matches(d.rel_path, needle)) {
+            matched_file = true;
         }
+        if (!matched_file) return false;
     }
     return true;
 }
 
-// Extract sub-tokens of a query term/phrase for inverted-index lookup.
-std::vector<std::string> query_term_tokens(std::string_view raw_lower) {
+// Extract sub-tokens of a query term/phrase for inverted-index lookup
+// (matches index tokenizer: camelCase split, CJK bigrams, and c++/c#/g++ preservation).
+std::vector<std::string> query_term_tokens(std::string_view raw) {
     std::vector<std::string> toks;
     size_t i = 0;
-    const size_t n = raw_lower.size();
+    const size_t n = raw.size();
     while (i < n) {
-        unsigned char c = static_cast<unsigned char>(raw_lower[i]);
+        unsigned char c = static_cast<unsigned char>(raw[i]);
         if (c >= 0x80) {
             size_t s = i;
-            while (i < n && static_cast<unsigned char>(raw_lower[i]) >= 0x80) ++i;
-            append_unique_str(toks, std::string(raw_lower.substr(s, i - s)));
+            while (i < n && static_cast<unsigned char>(raw[i]) >= 0x80) ++i;
+            std::string_view urun = raw.substr(s, i - s);
+            auto offs = utf8_codepoint_offsets(urun);
+            if (offs.size() >= 3) {
+                const size_t cp_cnt = offs.size() - 1;
+                const size_t max_bg = std::min<size_t>(cp_cnt - 1, 24);
+                for (size_t b = 0; b < max_bg; ++b) {
+                    append_unique_str(toks, std::string(urun.substr(offs[b], offs[b + 2] - offs[b])));
+                }
+            } else if (urun.size() <= 64) {
+                append_unique_str(toks, std::string(urun));
+            }
             continue;
         }
         if (!is_alnum_ascii(c)) {
@@ -1823,9 +2402,38 @@ std::vector<std::string> query_term_tokens(std::string_view raw_lower) {
             continue;
         }
         size_t s = i;
-        while (i < n && is_alnum_ascii(static_cast<unsigned char>(raw_lower[i]))) ++i;
-        std::string part(raw_lower.substr(s, i - s));
-        if (part.size() >= 2) append_unique_str(toks, std::move(part));
+        while (i < n && is_ident_char(static_cast<unsigned char>(raw[i]))) ++i;
+        size_t e = i;
+        while (e > s && !is_alnum_ascii(static_cast<unsigned char>(raw[e - 1]))) {
+            if (raw[e - 1] == '+' && e >= s + 2 && raw[e - 2] == '+') break;
+            if (raw[e - 1] == '#' && e == s + 2 && is_alnum_ascii(static_cast<unsigned char>(raw[s]))) {
+                break;
+            }
+            --e;
+        }
+        std::string_view raw_comp = raw.substr(s, e - s);
+        std::string low_comp = ascii_lower(raw_comp);
+        if (low_comp == "c++" || low_comp == "c#" || low_comp == "f#" || low_comp == "g++" ||
+            low_comp == "clang++") {
+            append_unique_str(toks, std::move(low_comp));
+            continue;
+        }
+        size_t j = 0;
+        while (j < raw_comp.size()) {
+            while (j < raw_comp.size() && !is_alnum_ascii(static_cast<unsigned char>(raw_comp[j]))) {
+                ++j;
+            }
+            size_t ps = j;
+            while (j < raw_comp.size() && is_alnum_ascii(static_cast<unsigned char>(raw_comp[j]))) {
+                ++j;
+            }
+            if (j > ps) {
+                auto camel = split_camel_case(raw_comp.substr(ps, j - ps));
+                for (auto& cp : camel) {
+                    if (cp.size() >= 2) append_unique_str(toks, std::move(cp));
+                }
+            }
+        }
     }
     return toks;
 }
@@ -1836,10 +2444,22 @@ struct ExpandedTerm {
     bool is_fuzzy = false;
 };
 
-// Expand a single query token against the index vocabulary:
-// exact (1.0) > stem (0.85) > prefix (0.75, bounded) > edit-distance-1 typo fallback (0.55, bounded)
-std::vector<ExpandedTerm> expand_token(const std::string& tok, const IndexData& idx) {
+// Expand a single query token against eligible docs in the index vocabulary:
+// exact (1.0) > stem (0.85) > deterministic sorted prefix (>=5 chars, 0.75) > deterministic sorted typo (0.55)
+std::vector<ExpandedTerm> expand_token(const std::string& tok, const IndexData& idx,
+                                       const std::vector<uint8_t>& eligible) {
+    const uint32_t N = static_cast<uint32_t>(eligible.size());
     std::vector<ExpandedTerm> out;
+
+    auto has_eligible_hit = [&](const std::string& vt) -> bool {
+        auto it = idx.postings.find(vt);
+        if (it == idx.postings.end()) return false;
+        for (const auto& p : it->second) {
+            if (p.doc_id < N && eligible[p.doc_id]) return true;
+        }
+        return false;
+    };
+
     auto add_unique = [&](const std::string& vt, double w, bool fuzzy) {
         for (const auto& e : out) {
             if (e.vocab_term == vt) return;
@@ -1847,36 +2467,55 @@ std::vector<ExpandedTerm> expand_token(const std::string& tok, const IndexData& 
         out.push_back(ExpandedTerm{vt, w, fuzzy});
     };
 
-    if (idx.postings.contains(tok)) {
+    if (has_eligible_hit(tok)) {
         add_unique(tok, 1.0, false);
     }
 
     // Stem match
     std::string stem = light_stem(tok);
-    if (stem != tok && stem.size() >= 3 && idx.postings.contains(stem)) {
+    if (stem != tok && stem.size() >= 3 && has_eligible_hit(stem)) {
         add_unique(stem, 0.85, false);
     }
 
-    // Bounded prefix expansion (only for ASCII words >= 4 chars, up to 6 expansions)
-    if (tok.size() >= 4 && static_cast<unsigned char>(tok[0]) < 0x80) {
-        size_t pref_added = 0;
+    // Deterministic bounded prefix expansion ONLY if zero eligible exact/stem hits exist (ASCII >= 5 chars)
+    if (out.empty() && tok.size() >= 5 && static_cast<unsigned char>(tok[0]) < 0x80) {
+        std::vector<std::string> pref_cands;
         for (const auto& [vt, plist] : idx.postings) {
-            if (vt.size() > tok.size() && vt.starts_with(tok)) {
-                add_unique(vt, 0.75, false);
-                if (++pref_added >= 6) break;
+            if (vt.size() > tok.size() && vt.starts_with(tok) && has_eligible_hit(vt)) {
+                pref_cands.push_back(vt);
             }
+        }
+        std::sort(pref_cands.begin(), pref_cands.end(),
+                  [](const std::string& a, const std::string& b) {
+                      if (a.size() != b.size()) return a.size() < b.size();
+                      return a < b;
+                  });
+        const size_t cap = std::min<size_t>(pref_cands.size(), 6);
+        for (size_t i = 0; i < cap; ++i) {
+            add_unique(pref_cands[i], 0.75, false);
         }
     }
 
-    // Bounded edit-distance-1 typo fallback ONLY if zero exact/stem/prefix hits exist
+    // Deterministic bounded edit-distance-1 typo fallback ONLY if zero eligible exact/stem/prefix hits exist
     if (out.empty() && tok.size() >= 4 && static_cast<unsigned char>(tok[0]) < 0x80) {
-        size_t fuzzy_added = 0;
+        std::vector<std::string> fuzzy_cands;
         for (const auto& [vt, plist] : idx.postings) {
             if (vt.size() >= 3 && static_cast<unsigned char>(vt[0]) < 0x80 &&
-                edit_distance_le_1(tok, vt)) {
-                add_unique(vt, 0.55, true);
-                if (++fuzzy_added >= 6) break;
+                edit_distance_le_1(tok, vt) && has_eligible_hit(vt)) {
+                fuzzy_cands.push_back(vt);
             }
+        }
+        std::sort(fuzzy_cands.begin(), fuzzy_cands.end(),
+                  [&](const std::string& a, const std::string& b) {
+                      const size_t da = (a.size() > tok.size()) ? (a.size() - tok.size()) : (tok.size() - a.size());
+                      const size_t db = (b.size() > tok.size()) ? (b.size() - tok.size()) : (tok.size() - b.size());
+                      if (da != db) return da < db;
+                      if (a.size() != b.size()) return a.size() < b.size();
+                      return a < b;
+                  });
+        const size_t cap = std::min<size_t>(fuzzy_cands.size(), 6);
+        for (size_t i = 0; i < cap; ++i) {
+            add_unique(fuzzy_cands[i], 0.55, true);
         }
     }
     return out;
@@ -1891,7 +2530,7 @@ double compute_decay_and_tier_multiplier(const DocMeta& d, int64_t today_days) {
         tier_mult *= 1.20;
     } else if (d.tier == DocTier::Digest) {
         half_life = 120.0;
-        tier_mult *= 1.05;
+        tier_mult *= 0.95;  // Primary turns naturally rank above derived digests on mixed queries
     }
 
     if (d.importance == Importance::Critical) {
@@ -1920,7 +2559,8 @@ double compute_decay_and_tier_multiplier(const DocMeta& d, int64_t today_days) {
     return tier_mult * decay_factor;
 }
 
-// Load lines for a single doc, verifying file fingerprint (and re-parsing if file changed externally).
+// Load lines for a single doc using fstat on the opened fd (zero stat-then-open TOCTOU).
+// If file changed externally, re-parses and prioritizes exact ID match before heading fallback.
 bool load_doc_lines(const fs::path& root_dir, const IndexData& idx, const DocMeta& d,
                     std::vector<std::string>& lines_out, uint32_t& start_line_out,
                     uint32_t& end_line_out) {
@@ -1929,20 +2569,56 @@ bool load_doc_lines(const fs::path& root_dir, const IndexData& idx, const DocMet
     end_line_out = d.end_line;
     fs::path full = root_dir / d.rel_path;
 
+    int fd = ::open(full.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+
     int64_t cur_mtime = 0;
     uint64_t cur_size = 0;
-    if (!stat_fingerprint(full, cur_mtime, cur_size)) return false;
+    bool ok_stat = fstat_fingerprint(fd, cur_mtime, cur_size);
+    if (!ok_stat) {
+        ::close(fd);
+        return false;
+    }
+
+    std::string raw_content;
+    raw_content.reserve(static_cast<size_t>(cur_size));
+    char buf[8192];
+    while (true) {
+        ssize_t r = ::read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (r == 0) break;
+        raw_content.append(buf, static_cast<size_t>(r));
+    }
+    ::close(fd);
 
     bool fingerprint_ok = (d.file_idx < idx.files.size() &&
                            idx.files[d.file_idx].mtime_ns == cur_mtime &&
                            idx.files[d.file_idx].size == cur_size);
+    if (fingerprint_ok && idx.files[d.file_idx].content_hash != 0) {
+        uint64_t live_hash = fnv1a64(raw_content.data(), raw_content.size());
+        if (live_hash != idx.files[d.file_idx].content_hash) {
+            fingerprint_ok = false;
+        }
+    }
 
     if (!fingerprint_ok) {
-        // File changed since cached index snapshot: re-parse just this file on the fly!
+        // File changed since cached index snapshot: re-parse and prefer exact ID match first!
         std::vector<ParsedSection> fresh;
         if (!parse_markdown_file(full, d.rel_path, d.file_idx, fresh)) return false;
         for (const auto& ps : fresh) {
-            if (ps.meta.id == d.id || ps.meta.heading == d.heading) {
+            if (ps.meta.id == d.id) {
+                lines_out = ps.lines;
+                start_line_out = ps.meta.start_line;
+                end_line_out = ps.meta.end_line;
+                return true;
+            }
+        }
+        for (const auto& ps : fresh) {
+            if (ps.meta.heading == d.heading) {
                 lines_out = ps.lines;
                 start_line_out = ps.meta.start_line;
                 end_line_out = ps.meta.end_line;
@@ -1952,8 +2628,7 @@ bool load_doc_lines(const fs::path& root_dir, const IndexData& idx, const DocMet
         return false;
     }
 
-    std::ifstream in(full, std::ios::binary);
-    if (!in.is_open()) return false;
+    std::istringstream in(raw_content);
     std::string line;
     uint32_t ln = 0;
     while (std::getline(in, line)) {
@@ -2057,10 +2732,13 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
     std::vector<MatchResult> results;
     if (N == 0) return results;
 
+    const auto alias_map = build_project_alias_map(idx);
+    const std::string resolved_project = resolve_project_slug(cfg.project_filter, alias_map);
+
     // 1. Pre-filter eligible docs (applies --project, --from/--to, --tag, --agent, --file, --tier, --active-only)
     std::vector<uint8_t> eligible(N, 0);
     for (uint32_t i = 0; i < N; ++i) {
-        if (doc_matches_filters(idx.docs[i], cfg)) {
+        if (doc_matches_filters(idx.docs[i], cfg, resolved_project)) {
             eligible[i] = 1;
         }
     }
@@ -2092,16 +2770,33 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
 
     const int64_t today_days = current_utc_days();
 
+    // Cache loaded lowercased doc text during phrase verification to avoid repeated disk reads.
+    std::unordered_map<uint32_t, std::string> verified_doc_text_cache;
+    auto get_doc_lower_text = [&](uint32_t did, std::string& out_text) -> bool {
+        auto it = verified_doc_text_cache.find(did);
+        if (it != verified_doc_text_cache.end()) {
+            out_text = it->second;
+            return true;
+        }
+        std::vector<std::string> lines;
+        uint32_t sl = 0, el = 0;
+        if (!load_doc_lines(cfg.root_dir, idx, idx.docs[did], lines, sl, el)) {
+            return false;
+        }
+        std::string joined = ascii_lower(idx.docs[did].heading) + "\n";
+        for (const auto& l : lines) joined += ascii_lower(l) + "\n";
+        verified_doc_text_cache[did] = joined;
+        out_text = std::move(joined);
+        return true;
+    };
+
     // Case A: Filter-only browse (no positive query terms)
     if (pq.or_branches.empty()) {
         for (uint32_t i = 0; i < N; ++i) {
             if (!eligible[i]) continue;
             if (!phrase_excludes.empty()) {
-                std::vector<std::string> lines;
-                uint32_t sl = 0, el = 0;
-                if (load_doc_lines(cfg.root_dir, idx, idx.docs[i], lines, sl, el)) {
-                    std::string joined = ascii_lower(idx.docs[i].heading) + "\n";
-                    for (const auto& l : lines) joined += ascii_lower(l) + "\n";
+                std::string joined;
+                if (get_doc_lower_text(i, joined)) {
                     bool excluded = false;
                     for (const auto& pex : phrase_excludes) {
                         if (joined.contains(pex)) {
@@ -2133,7 +2828,6 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
             -> std::unordered_map<uint32_t, std::pair<double, bool>> {
             std::unordered_map<uint32_t, std::pair<double, bool>> acc;
 
-            // If compound token itself exists directly in postings (e.g., "agent-hub"), include it
             std::vector<std::string> sub_toks = query_term_tokens(qt.text);
             if (sub_toks.empty()) return acc;
 
@@ -2141,15 +2835,13 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
             for (const auto& st : sub_toks) {
                 std::vector<ExpandedTerm> exps;
                 if (qt.is_phrase) {
-                    // Phrases require exact sub-token match in postings before substring verification
                     if (idx.postings.contains(st)) {
                         exps.push_back(ExpandedTerm{st, 1.0, false});
                     }
                 } else {
-                    exps = expand_token(st, idx);
+                    exps = expand_token(st, idx, eligible);
                 }
 
-                // Collect best score per doc for this sub-token
                 std::unordered_map<uint32_t, std::pair<double, bool>> sub_scores;
                 for (const auto& et : exps) {
                     auto pit = idx.postings.find(et.vocab_term);
@@ -2165,7 +2857,6 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
                         const double dl = static_cast<double>(idx.docs[p.doc_id].doc_len);
                         double bm25 =
                             idf * (tf_w * (k1 + 1.0)) / (tf_w + k1 * (1.0 - b + b * dl / avgdl));
-                        // Field presence bonus
                         if (p.field_mask & kFieldHeading) bm25 *= 1.25;
                         if (p.field_mask & kFieldTag) bm25 *= 1.15;
                         if (p.field_mask & kFieldFile) bm25 *= 1.15;
@@ -2182,7 +2873,6 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
                     acc = std::move(sub_scores);
                     first_sub = false;
                 } else {
-                    // Intersect: doc must contain ALL sub-tokens of this compound/phrase
                     for (auto ait = acc.begin(); ait != acc.end();) {
                         auto sit = sub_scores.find(ait->first);
                         if (sit == sub_scores.end()) {
@@ -2199,15 +2889,15 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
 
             if (qt.is_phrase) {
                 for (auto& [did, pair_val] : acc) {
-                    pair_val.first *= 1.30;  // Exact phrase bonus
+                    pair_val.first *= 1.30;
                 }
             }
             return acc;
         };
 
-        // Evaluate each OR branch (AND of its terms) and take best branch score per doc
+        // Evaluate each OR branch (AND of its terms), verifying phrases PER BRANCH before
+        // updating best_doc_scores so a failed phrase branch NEVER clobbers a valid OR branch!
         std::unordered_map<uint32_t, std::pair<double, bool>> best_doc_scores;
-        std::unordered_map<uint32_t, std::vector<std::string>> required_phrases_per_doc;
 
         for (const auto& branch : pq.or_branches) {
             if (branch.empty()) continue;
@@ -2237,50 +2927,38 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
             }
 
             for (const auto& [did, sc] : branch_acc) {
+                if (!branch_phrases.empty()) {
+                    std::string joined;
+                    if (!get_doc_lower_text(did, joined)) continue;
+                    bool phrase_ok = true;
+                    for (const auto& ph : branch_phrases) {
+                        if (!joined.contains(ph)) {
+                            phrase_ok = false;
+                            break;
+                        }
+                    }
+                    if (!phrase_ok) continue;
+                }
                 auto it = best_doc_scores.find(did);
                 if (it == best_doc_scores.end() || sc.first > it->second.first) {
                     best_doc_scores[did] = sc;
-                    if (!branch_phrases.empty()) {
-                        required_phrases_per_doc[did] = branch_phrases;
-                    } else {
-                        required_phrases_per_doc.erase(did);
-                    }
                 }
             }
         }
 
-        // Verify exact phrases & phrase-excludes ONLY on surviving candidates
+        // Apply global phrase-excludes on surviving matches
         for (const auto& [did, sc] : best_doc_scores) {
-            bool need_verify =
-                required_phrases_per_doc.contains(did) || !phrase_excludes.empty();
-            if (need_verify) {
-                std::vector<std::string> lines;
-                uint32_t sl = 0, el = 0;
-                if (!load_doc_lines(cfg.root_dir, idx, idx.docs[did], lines, sl, el)) {
-                    continue;
-                }
-                std::string joined = ascii_lower(idx.docs[did].heading) + "\n";
-                for (const auto& l : lines) joined += ascii_lower(l) + "\n";
-
-                bool ok = true;
-                auto rpit = required_phrases_per_doc.find(did);
-                if (rpit != required_phrases_per_doc.end()) {
-                    for (const auto& ph : rpit->second) {
-                        if (!joined.contains(ph)) {
-                            ok = false;
-                            break;
-                        }
+            if (!phrase_excludes.empty()) {
+                std::string joined;
+                if (!get_doc_lower_text(did, joined)) continue;
+                bool excluded = false;
+                for (const auto& pex : phrase_excludes) {
+                    if (joined.contains(pex)) {
+                        excluded = true;
+                        break;
                     }
                 }
-                if (ok) {
-                    for (const auto& pex : phrase_excludes) {
-                        if (joined.contains(pex)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (!ok) continue;
+                if (excluded) continue;
             }
 
             MatchResult mr;
@@ -2296,11 +2974,13 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
         }
     }
 
-    // Deterministic ranking
+    // Strict total ordering (quantized score key avoids epsilon strict-weak-ordering UB)
     SortMode eff_sort = pq.empty ? SortMode::Newest : cfg.sort;
     std::sort(results.begin(), results.end(), [&](const MatchResult& a, const MatchResult& b) {
-        if (eff_sort == SortMode::Relevance && std::fabs(a.score - b.score) > 1e-6) {
-            return a.score > b.score;
+        if (eff_sort == SortMode::Relevance) {
+            const int64_t sa = std::llround(a.score * 10000.0);
+            const int64_t sb = std::llround(b.score * 10000.0);
+            if (sa != sb) return sa > sb;
         }
         if (a.meta.date != b.meta.date) return a.meta.date > b.meta.date;
         if (a.meta.timestamp != b.meta.timestamp) return a.meta.timestamp > b.meta.timestamp;
@@ -2308,13 +2988,18 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
         return a.meta.start_line < b.meta.start_line;
     });
 
-    // Deduplicate derived digests against matching primary turns:
-    // Primary turns/briefs are NEVER swallowed by a derived digest; a digest is skipped
-    // if every one of its source_ids is already present among the matching primary results.
-    std::unordered_set<std::string> primary_ids;
-    for (const auto& r : results) {
-        if (r.meta.tier != DocTier::Digest) {
-            primary_ids.insert(r.meta.id);
+    // Primary-first, page-aware digest deduplication:
+    // Suppress a derived digest on mixed queries if any of its source_ids already appeared
+    // among the primary hits emitted before it (within the returned page), OR if all of its
+    // source_ids matched in the top primary page. Never suppresses digests when --tier digest.
+    std::unordered_set<std::string> top_primary_ids;
+    {
+        size_t seen_non_digest = 0;
+        for (const auto& r : results) {
+            if (r.meta.tier != DocTier::Digest) {
+                top_primary_ids.insert(r.meta.id);
+                if (++seen_non_digest >= static_cast<size_t>(cfg.limit)) break;
+            }
         }
     }
 
@@ -2324,21 +3009,21 @@ std::vector<MatchResult> execute_query(const IndexData& idx, const ParsedQuery& 
     for (auto& r : results) {
         if (r.meta.tier == DocTier::Digest && !r.meta.source_ids.empty() &&
             cfg.tier_filter != "digest") {
-            bool all_covered = true;
+            bool any_shown = false;
             for (const auto& sid : r.meta.source_ids) {
-                if (!primary_ids.contains(sid)) {
-                    all_covered = false;
+                if (top_primary_ids.contains(sid)) {
+                    any_shown = true;
                     break;
                 }
             }
-            if (all_covered) continue;
+            if (any_shown) continue;
         }
         if (seen_ids.contains(r.meta.id)) continue;
         seen_ids.insert(r.meta.id);
         deduped.push_back(std::move(r));
     }
 
-    // Hydrate snippets/sections ONLY for the top `cfg.limit` winners (zero /mnt/c/ reads in index mode!)
+    // Hydrate snippets/sections ONLY for the top `cfg.limit` winners (zero disk reads in index mode!)
     if (cfg.mode != OutputMode::Index) {
         const size_t hydrate_n = std::min<size_t>(deduped.size(), static_cast<size_t>(cfg.limit));
         for (size_t i = 0; i < hydrate_n; ++i) {
@@ -2492,7 +3177,8 @@ std::string serialize_result_json(const MatchResult& r, OutputMode mode,
 }
 
 void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches, int scanned_files,
-                 int skipped_errors, const std::string& index_status, int64_t last_full_sync) {
+                 int skipped_errors, const std::string& index_status, int64_t last_full_sync,
+                 bool index_persisted) {
     const size_t total_matches = all_matches.size();
     const size_t cap_count = std::min<size_t>(total_matches, static_cast<size_t>(cfg.limit));
 
@@ -2522,6 +3208,7 @@ void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches,
         std::cout << "--- Showing " << returned << "/" << total_matches << " matches"
                   << " (index: " << index_status << ", files: " << scanned_files;
         if (skipped_errors > 0) std::cout << ", " << skipped_errors << " skipped errors";
+        if (!index_persisted) std::cout << ", index_not_persisted";
         if (truncated) std::cout << ", truncated";
         std::cout << ") ---\n";
         return;
@@ -2533,6 +3220,7 @@ void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches,
             oss << "{\"query\":\"" << json_escape(cfg.query) << "\","
                 << "\"mode\":\"" << mode_name(cfg.mode) << "\","
                 << "\"index_status\":\"" << json_escape(index_status) << "\","
+                << "\"index_persisted\":" << (index_persisted ? "true" : "false") << ","
                 << "\"last_full_sync\":" << last_full_sync << ","
                 << "\"scanned_files\":" << scanned_files << ","
                 << "\"skipped_errors\":" << skipped_errors << ","
@@ -2550,14 +3238,14 @@ void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches,
 
         std::vector<std::string> items;
         bool truncated = (total_matches > cap_count);
-        const size_t base_overhead = build_envelope({}, true).size() + 8;
+        const size_t base_overhead = build_envelope({}, true).size();
         size_t used = base_overhead;
 
         for (size_t i = 0; i < cap_count; ++i) {
             std::string item = serialize_result_json(all_matches[i], cfg.mode);
             size_t extra = item.size() + (items.empty() ? 0 : 1);
             if (used + extra > cfg.max_chars) {
-                if (items.empty() && cfg.max_chars > base_overhead + 80) {
+                if (items.empty() && cfg.max_chars > base_overhead + 32) {
                     size_t budget = cfg.max_chars - base_overhead;
                     while (true) {
                         std::string trimmed =
@@ -2566,8 +3254,8 @@ void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches,
                             items.push_back(std::move(trimmed));
                             break;
                         }
-                        if (budget <= 16) break;
-                        budget = (budget * 2) / 3;
+                        if (budget == 0) break;
+                        budget = (budget <= 16) ? 0 : (budget * 2) / 3;
                     }
                 }
                 truncated = true;
@@ -2585,7 +3273,7 @@ void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches,
     size_t used = 0;
     size_t returned = 0;
     bool truncated = (total_matches > cap_count);
-    const size_t meta_reserve = 180;
+    const size_t meta_reserve = 200;
     const size_t budget_cap =
         (cfg.max_chars > meta_reserve) ? (cfg.max_chars - meta_reserve) : cfg.max_chars;
 
@@ -2615,25 +3303,240 @@ void emit_output(const Config& cfg, const std::vector<MatchResult>& all_matches,
         ++returned;
     }
     std::cout << "{\"_meta\":true,\"index_status\":\"" << json_escape(index_status)
-              << "\",\"last_full_sync\":" << last_full_sync
+              << "\",\"index_persisted\":" << (index_persisted ? "true" : "false")
+              << ",\"last_full_sync\":" << last_full_sync
               << ",\"scanned_files\":" << scanned_files
               << ",\"skipped_errors\":" << skipped_errors
               << ",\"total_matches\":" << total_matches << ",\"returned\":" << returned
               << ",\"truncated\":" << (truncated ? "true" : "false") << "}\n";
 }
 
+// ------------------------- Project Discovery & Session Manifest -------------------------
+
+struct ProjectSummary {
+    std::string slug;
+    std::vector<std::string> aliases;
+    bool has_brief = false;
+    int pin_count = 0;
+    int active_turns = 0;
+    int superseded_turns = 0;
+    int digests = 0;
+    std::string latest_date;
+    std::vector<std::string> pinned_titles;
+    std::unordered_map<std::string, int> file_counts;
+};
+
+std::map<std::string, ProjectSummary> build_project_summaries(const IndexData& idx) {
+    std::map<std::string, ProjectSummary> summaries;
+    for (const auto& d : idx.docs) {
+        if (d.project.empty()) continue;
+        auto& ps = summaries[d.project];
+        if (ps.slug.empty()) ps.slug = d.project;
+        if (!d.date.empty() && d.date > ps.latest_date) {
+            ps.latest_date = d.date;
+        }
+        if (d.tier == DocTier::Brief) {
+            ps.has_brief = true;
+            for (const auto& al : d.project_aliases) {
+                append_unique_str(ps.aliases, al);
+            }
+            if (!d.is_superseded) {
+                ++ps.pin_count;
+                std::string clean_title = d.heading;
+                if (clean_title.starts_with("[PINNED]")) {
+                    clean_title = trim(std::string_view(clean_title).substr(8));
+                }
+                append_unique_str(ps.pinned_titles, std::move(clean_title));
+            }
+        } else if (d.tier == DocTier::Digest) {
+            ++ps.digests;
+        } else {
+            if (d.is_superseded) {
+                ++ps.superseded_turns;
+            } else {
+                ++ps.active_turns;
+            }
+        }
+        if (!d.is_superseded && d.tier != DocTier::Digest) {
+            for (const auto& fp : d.files_mentioned) {
+                size_t slash = fp.rfind('/');
+                std::string short_fp = (slash == std::string::npos) ? fp : fp.substr(slash + 1);
+                if (!short_fp.empty()) {
+                    ps.file_counts[short_fp] += 1;
+                }
+            }
+        }
+    }
+    return summaries;
+}
+
+std::vector<std::string> top_tracked_files(const ProjectSummary& ps, size_t max_files = 16) {
+    std::vector<std::pair<std::string, int>> items(ps.file_counts.begin(), ps.file_counts.end());
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    std::vector<std::string> out;
+    const size_t n = std::min(items.size(), max_files);
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) out.push_back(items[i].first);
+    return out;
+}
+
+void emit_projects_list(const IndexData& idx, const Config& cfg, const std::string& index_status) {
+    auto summaries = build_project_summaries(idx);
+    if (cfg.format == OutputFormat::Json || cfg.format == OutputFormat::Jsonl) {
+        std::ostringstream oss;
+        oss << "{\"index_status\":\"" << json_escape(index_status) << "\",\"projects\":[";
+        bool first = true;
+        for (const auto& [slug, ps] : summaries) {
+            if (!first) oss << ",";
+            first = false;
+            auto files = top_tracked_files(ps, 12);
+            oss << "{\"slug\":\"" << json_escape(ps.slug) << "\","
+                << "\"has_brief\":" << (ps.has_brief ? "true" : "false") << ","
+                << "\"pin_count\":" << ps.pin_count << ","
+                << "\"active_turns\":" << ps.active_turns << ","
+                << "\"superseded_turns\":" << ps.superseded_turns << ","
+                << "\"digests\":" << ps.digests << ","
+                << "\"latest_date\":\"" << json_escape(ps.latest_date) << "\","
+                << "\"aliases\":[";
+            for (size_t i = 0; i < ps.aliases.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "\"" << json_escape(ps.aliases[i]) << "\"";
+            }
+            oss << "],\"pinned_titles\":[";
+            for (size_t i = 0; i < ps.pinned_titles.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "\"" << json_escape(ps.pinned_titles[i]) << "\"";
+            }
+            oss << "],\"tracked_files\":[";
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "\"" << json_escape(files[i]) << "\"";
+            }
+            oss << "]}";
+        }
+        oss << "]}\n";
+        std::cout << oss.str();
+        return;
+    }
+
+    for (const auto& [slug, ps] : summaries) {
+        std::cout << ps.slug << " (pins=" << ps.pin_count << ", active_turns=" << ps.active_turns
+                  << ", latest=" << (ps.latest_date.empty() ? "none" : ps.latest_date) << ")\n";
+    }
+}
+
+void emit_manifest(const IndexData& idx, const Config& cfg, const std::string& index_status) {
+    auto summaries = build_project_summaries(idx);
+    auto alias_map = build_project_alias_map(idx);
+    const size_t cap = cfg.max_chars_explicit ? cfg.max_chars : 800;
+
+    std::string target = resolve_project_slug(cfg.project_filter, alias_map);
+    std::vector<const ProjectSummary*> chosen;
+    if (!target.empty()) {
+        auto it = summaries.find(target);
+        if (it != summaries.end() && (it->second.pin_count > 0 || it->second.active_turns > 0)) {
+            chosen.push_back(&it->second);
+        }
+    } else {
+        for (const auto& [slug, ps] : summaries) {
+            if (ps.pin_count > 0 || ps.active_turns > 0) {
+                chosen.push_back(&ps);
+            }
+        }
+    }
+
+    if (chosen.empty()) {
+        if (cfg.format == OutputFormat::Json || cfg.format == OutputFormat::Jsonl) {
+            std::ostringstream oss;
+            oss << "{\"has_memory\":false,\"index_status\":\"" << json_escape(index_status) << "\"";
+            if (!cfg.project_filter.empty()) {
+                oss << ",\"requested_project\":\"" << json_escape(cfg.project_filter) << "\"";
+            }
+            oss << ",\"available_projects\":[";
+            bool first = true;
+            for (const auto& [slug, ps] : summaries) {
+                if (!first) oss << ",";
+                first = false;
+                oss << "\"" << json_escape(slug) << "\"";
+            }
+            oss << "]}\n";
+            std::cout << oss.str();
+        }
+        // In text mode, emit 0 bytes when empty so hooks add literally 0 tokens!
+        return;
+    }
+
+    // Build compact human/agent TOC string within budget
+    std::ostringstream text_oss;
+    for (size_t idx_p = 0; idx_p < chosen.size(); ++idx_p) {
+        const auto& ps = *chosen[idx_p];
+        if (idx_p > 0) text_oss << "\n";
+        text_oss << "[memsearch] project=" << ps.slug << " (pins=" << ps.pin_count
+                 << ", active_turns=" << ps.active_turns;
+        if (!ps.latest_date.empty()) text_oss << ", latest=" << ps.latest_date;
+        text_oss << ")";
+        if (!ps.pinned_titles.empty()) {
+            text_oss << "\nPinned: ";
+            for (size_t i = 0; i < ps.pinned_titles.size() && i < 8; ++i) {
+                if (i > 0) text_oss << " | ";
+                text_oss << ps.pinned_titles[i];
+            }
+        }
+        auto files = top_tracked_files(ps, 12);
+        if (!files.empty()) {
+            text_oss << "\nFiles with history: ";
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (i > 0) text_oss << ", ";
+                text_oss << files[i];
+            }
+        }
+        text_oss << "\nCall get_project_brief(\"" << ps.slug
+                 << "\") or search_memory(file=\"<name>\", mode=\"index\") before editing tracked files.";
+    }
+    std::string manifest_text = truncate_utf8(text_oss.str(), cap, "...");
+
+    if (cfg.format == OutputFormat::Json || cfg.format == OutputFormat::Jsonl) {
+        const auto& ps = *chosen[0];
+        auto files = top_tracked_files(ps, 16);
+        std::ostringstream oss;
+        oss << "{\"has_memory\":true,\"index_status\":\"" << json_escape(index_status) << "\","
+            << "\"project\":\"" << json_escape(ps.slug) << "\","
+            << "\"pin_count\":" << ps.pin_count << ","
+            << "\"active_turns\":" << ps.active_turns << ","
+            << "\"latest_date\":\"" << json_escape(ps.latest_date) << "\","
+            << "\"pinned_titles\":[";
+        for (size_t i = 0; i < ps.pinned_titles.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "\"" << json_escape(ps.pinned_titles[i]) << "\"";
+        }
+        oss << "],\"tracked_files\":[";
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "\"" << json_escape(files[i]) << "\"";
+        }
+        oss << "],\"manifest_text\":\"" << json_escape(manifest_text) << "\"}\n";
+        std::cout << oss.str();
+        return;
+    }
+
+    std::cout << manifest_text << "\n";
+}
+
 // ------------------------- CLI Parsing -------------------------
 
 void print_usage(std::ostream& os) {
-    os << "memsearch v3 — FTLC Persistent Memory Search Engine\n\n"
+    os << "memsearch v3.1 — Persistent Markdown Memory Search Engine\n\n"
        << "Usage:\n"
        << "  memsearch <folder_path> [query] [options]\n\n"
        << "Options:\n"
        << "  -q, --query <text>          Boolean query (AND default, OR / |, \"phrase\", -exclude)\n"
-       << "  -p, --project <slug>        Filter by project slug (or 'global')\n"
+       << "  -p, --project <slug>        Filter by project slug or alias (or 'global')\n"
        << "  -t, --tag <tag>             Require tag (repeatable; # optional)\n"
-       << "  -a, --agent <name>          Filter by agent (neon, codex, grok)\n"
-       << "      --file <path-fragment>  Filter to entries touching/mentioning a file path\n"
+       << "  -a, --agent <name>          Exact-token agent filter (claude, codex, grok, neon)\n"
+       << "      --file <path-fragment>  Path-boundary filter for entries touching a file\n"
        << "      --tier <tier>           Filter by tier: brief | turn | digest\n"
        << "      --importance <imp>      Filter by importance: critical | normal | ephemeral\n"
        << "      --active-only           Exclude superseded entries\n"
@@ -2649,7 +3552,9 @@ void print_usage(std::ostream& os) {
        << "      --update-file <rel>     Incrementally re-index one relative file and save\n"
        << "      --index-dir <dir>       Cache dir (default ~/.cache/memsearch)\n"
        << "      --no-index              Bypass persistent binary index\n"
-       << "      --stats                 Print index health stats and exit\n"
+       << "      --stats                 Print index health stats + projects and exit\n"
+       << "      --list-projects         List indexed projects, aliases, and counts and exit\n"
+       << "      --manifest              Emit compact SessionStart TOC manifest (0 bytes if empty)\n"
        << "      --all                   Include _TEMPLATE.md / README.md / MEMORY_RULE.md\n"
        << "  -h, --help                  Show this help\n";
 }
@@ -2685,6 +3590,10 @@ bool parse_args(int argc, char* argv[], Config& cfg, std::string& err_out) {
             cfg.no_index = true;
         } else if (arg == "--stats") {
             cfg.show_stats = true;
+        } else if (arg == "--list-projects") {
+            cfg.list_projects = true;
+        } else if (arg == "--manifest") {
+            cfg.show_manifest = true;
         } else if (arg == "-q" || arg == "--query") {
             const char* v = need_val(arg);
             if (!v) return false;
@@ -2814,6 +3723,7 @@ bool parse_args(int argc, char* argv[], Config& cfg, std::string& err_out) {
                 return false;
             }
             cfg.max_chars = static_cast<size_t>(mc);
+            cfg.max_chars_explicit = true;
         } else if (arg == "--") {
             for (int j = i + 1; j < argc; ++j) positional.emplace_back(argv[j]);
             break;
@@ -2873,7 +3783,8 @@ int main(int argc, char* argv[]) {
     }
 
     fs::path canon = fs::weakly_canonical(cfg.root_dir, ec);
-    const std::string canonical_root = ec ? cfg.root_dir.generic_string() : canon.generic_string();
+    const fs::path root_canon = ec ? cfg.root_dir : canon;
+    const std::string canonical_root = root_canon.generic_string();
     const fs::path idx_dir = cfg.index_dir.empty() ? resolve_default_index_dir() : cfg.index_dir;
     const fs::path idx_path = compute_index_path(idx_dir, canonical_root, cfg.include_all);
     fs::path lock_path = idx_path;
@@ -2883,37 +3794,49 @@ int main(int argc, char* argv[]) {
     int scanned_files = 0;
     int skipped_errors = 0;
     std::string index_status = "direct";
+    bool index_persisted = true;
 
     if (cfg.no_index) {
         bool dirty = false;
-        sync_index(cfg.root_dir, canonical_root, cfg.include_all, nullptr, idx, scanned_files,
-                   skipped_errors, dirty);
+        sync_index(cfg.root_dir, root_canon, canonical_root, cfg.include_all, nullptr, idx,
+                   scanned_files, skipped_errors, dirty);
         index_status = "direct";
+        index_persisted = false;
     } else if (!cfg.update_file.empty()) {
         fs::create_directories(idx_dir, ec);
-        FileLockGuard lock(lock_path);
+        FileLockGuard lock(lock_path, false);
+        if (!lock.is_locked()) {
+            std::cerr << "Error: Failed to acquire exclusive index lock: " << lock_path << "\n";
+            return 1;
+        }
         IndexData existing;
         bool loaded = load_index(idx_path, canonical_root, existing);
         if (!loaded) {
             bool dirty = false;
-            sync_index(cfg.root_dir, canonical_root, cfg.include_all, nullptr, idx, scanned_files,
-                       skipped_errors, dirty);
+            sync_index(cfg.root_dir, root_canon, canonical_root, cfg.include_all, nullptr, idx,
+                       scanned_files, skipped_errors, dirty);
             index_status = "rebuilt";
         } else {
             idx = std::move(existing);
-            if (!update_single_file_in_index(cfg.root_dir, cfg.update_file, cfg.include_all, idx)) {
+            if (!update_single_file_in_index(cfg.root_dir, root_canon, cfg.update_file,
+                                             cfg.include_all, idx)) {
                 std::cerr << "Error: Failed to update file in index: " << cfg.update_file << "\n";
                 return 1;
             }
             scanned_files = 1;
             index_status = "updated";
         }
-        (void)save_index(idx_path, idx);
+        index_persisted = save_index(idx_path, idx);
+        if (!index_persisted) {
+            std::cerr << "Error: Failed to persist binary index: " << idx_path << "\n";
+            return 1;
+        }
 
-        if (cfg.query.empty() && !cfg.show_stats && cfg.project_filter.empty() &&
-            cfg.tag_filters.empty() && cfg.agent_filter.empty() && cfg.file_filter.empty()) {
+        if (cfg.query.empty() && !cfg.show_stats && !cfg.list_projects && !cfg.show_manifest &&
+            cfg.project_filter.empty() && cfg.tag_filters.empty() && cfg.agent_filter.empty() &&
+            cfg.file_filter.empty()) {
             std::cout << "{\"ok\":true,\"index_status\":\"" << index_status
-                      << "\",\"files\":" << idx.files.size()
+                      << "\",\"index_persisted\":true,\"files\":" << idx.files.size()
                       << ",\"docs\":" << idx.docs.size()
                       << ",\"vocab\":" << idx.postings.size() << "}\n";
             return 0;
@@ -2926,27 +3849,80 @@ int main(int argc, char* argv[]) {
             index_status = "cached";
         } else {
             fs::create_directories(idx_dir, ec);
-            FileLockGuard lock(lock_path);
+            FileLockGuard lock(lock_path, false);
+            if (!lock.is_locked()) {
+                std::cerr << "Error: Failed to acquire exclusive index lock: " << lock_path << "\n";
+                return 1;
+            }
+            // Double-checked load under LOCK_EX so simultaneous cold readers don't both rebuild
+            if (load_index(idx_path, canonical_root, cached)) {
+                idx = std::move(cached);
+                scanned_files = static_cast<int>(idx.files.size());
+                index_status = "cached";
+            } else {
+                bool dirty = false;
+                sync_index(cfg.root_dir, root_canon, canonical_root, cfg.include_all, nullptr, idx,
+                           scanned_files, skipped_errors, dirty);
+                index_persisted = save_index(idx_path, idx);
+                index_status = "rebuilt";
+            }
+        }
+    } else if (cfg.sync == SyncMode::Auto) {
+        fs::create_directories(idx_dir, ec);
+        bool served_shared = false;
+        {
+            // Fast concurrent reader path: shared lock (LOCK_SH) when index is already up-to-date
+            FileLockGuard sh_lock(lock_path, true);
+            IndexData prev;
+            if (sh_lock.is_locked() && load_index(idx_path, canonical_root, prev) &&
+                !is_index_stale(cfg.root_dir, root_canon, cfg.include_all, prev)) {
+                idx = std::move(prev);
+                scanned_files = static_cast<int>(idx.files.size());
+                index_status = "cached";
+                served_shared = true;
+            }
+        }
+        if (!served_shared) {
+            FileLockGuard ex_lock(lock_path, false);
+            if (!ex_lock.is_locked()) {
+                std::cerr << "Error: Failed to acquire exclusive index lock: " << lock_path << "\n";
+                return 1;
+            }
+            IndexData prev;
+            bool has_prev = load_index(idx_path, canonical_root, prev);
             bool dirty = false;
-            sync_index(cfg.root_dir, canonical_root, cfg.include_all, nullptr, idx, scanned_files,
-                       skipped_errors, dirty);
-            (void)save_index(idx_path, idx);
-            index_status = "rebuilt";
+            sync_index(cfg.root_dir, root_canon, canonical_root, cfg.include_all,
+                       has_prev ? &prev : nullptr, idx, scanned_files, skipped_errors, dirty);
+            if (dirty || !has_prev) {
+                index_persisted = save_index(idx_path, idx);
+                index_status = has_prev ? "synced" : "rebuilt";
+            } else {
+                index_status = "cached";
+            }
         }
     } else {
+        // SyncMode::Rebuild
         fs::create_directories(idx_dir, ec);
-        FileLockGuard lock(lock_path);
-        IndexData prev;
-        bool has_prev = (cfg.sync != SyncMode::Rebuild) && load_index(idx_path, canonical_root, prev);
-        bool dirty = false;
-        sync_index(cfg.root_dir, canonical_root, cfg.include_all, has_prev ? &prev : nullptr, idx,
-                   scanned_files, skipped_errors, dirty);
-        if (dirty || !has_prev) {
-            (void)save_index(idx_path, idx);
-            index_status = has_prev ? "synced" : "rebuilt";
-        } else {
-            index_status = "cached";
+        FileLockGuard lock(lock_path, false);
+        if (!lock.is_locked()) {
+            std::cerr << "Error: Failed to acquire exclusive index lock: " << lock_path << "\n";
+            return 1;
         }
+        bool dirty = false;
+        sync_index(cfg.root_dir, root_canon, canonical_root, cfg.include_all, nullptr, idx,
+                   scanned_files, skipped_errors, dirty);
+        index_persisted = save_index(idx_path, idx);
+        index_status = "rebuilt";
+    }
+
+    if (cfg.list_projects) {
+        emit_projects_list(idx, cfg, index_status);
+        return 0;
+    }
+
+    if (cfg.show_manifest) {
+        emit_manifest(idx, cfg, index_status);
+        return 0;
     }
 
     if (cfg.show_stats) {
@@ -2959,10 +3935,21 @@ int main(int argc, char* argv[]) {
             if (d.tier == DocTier::Brief) ++briefs;
             if (d.tier == DocTier::Digest) ++digests;
         }
+        auto summaries = build_project_summaries(idx);
         if (cfg.format == OutputFormat::Json || cfg.format == OutputFormat::Jsonl) {
+            std::ostringstream proj_oss;
+            proj_oss << "[";
+            bool first = true;
+            for (const auto& [slug, ps] : summaries) {
+                if (!first) proj_oss << ",";
+                first = false;
+                proj_oss << "\"" << json_escape(slug) << "\"";
+            }
+            proj_oss << "]";
             std::cout << "{\"index_path\":\"" << json_escape(idx_path.generic_string())
                       << "\",\"index_status\":\"" << index_status
-                      << "\",\"index_bytes\":" << idx_bytes
+                      << "\",\"index_persisted\":" << (index_persisted ? "true" : "false")
+                      << ",\"index_bytes\":" << idx_bytes
                       << ",\"last_full_sync\":" << idx.last_full_sync
                       << ",\"files\":" << idx.files.size()
                       << ",\"docs\":" << idx.docs.size()
@@ -2970,7 +3957,8 @@ int main(int argc, char* argv[]) {
                       << ",\"digests\":" << digests
                       << ",\"superseded_docs\":" << sup_docs
                       << ",\"vocab_terms\":" << idx.postings.size()
-                      << ",\"avg_doc_len\":" << idx.avg_doc_len << "}\n";
+                      << ",\"avg_doc_len\":" << idx.avg_doc_len
+                      << ",\"projects\":" << proj_oss.str() << "}\n";
         } else {
             std::cout << "Index Path:     " << idx_path.generic_string() << "\n"
                       << "Index Status:   " << index_status << "\n"
@@ -2980,13 +3968,15 @@ int main(int argc, char* argv[]) {
                       << "Indexed Docs:   " << idx.docs.size()
                       << " (briefs: " << briefs << ", digests: " << digests
                       << ", superseded: " << sup_docs << ")\n"
-                      << "Vocab Terms:    " << idx.postings.size() << "\n";
+                      << "Vocab Terms:    " << idx.postings.size() << "\n"
+                      << "Projects:       " << summaries.size() << "\n";
         }
         return 0;
     }
 
     const ParsedQuery pq = parse_query(cfg.query);
     auto matches = execute_query(idx, pq, cfg);
-    emit_output(cfg, matches, scanned_files, skipped_errors, index_status, idx.last_full_sync);
+    emit_output(cfg, matches, scanned_files, skipped_errors, index_status, idx.last_full_sync,
+                index_persisted);
     return 0;
 }

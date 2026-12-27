@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable test suite for the memsearch C++23 binary inverted-index engine.
+"""Portable test suite for the memsearch v3.1 C++23 binary inverted-index engine.
 
 Runs cleanly on Linux, macOS, GitHub Actions CI, and Windows + WSL2.
 """
@@ -55,19 +55,19 @@ def main() -> None:
         os.makedirs(os.path.join(base, "projects", "beta", "2026", "12"), exist_ok=True)
         os.makedirs(os.path.join(base, "global", "2026", "11"), exist_ok=True)
 
-        # Tier 0 brief
+        # Tier 0 brief with alias
         with open(os.path.join(base, "projects", "alpha", "MEMORY.md"), "w", encoding="utf-8") as f:
             f.write(
-                "---\nproject: alpha\ntier: brief\nupdated: 2026-12-26\n---\n\n"
+                "---\nproject: alpha\naliases: [alpha-repo, alpha_alias]\ntier: brief\nupdated: 2026-12-26\n---\n\n"
                 "# alpha — Living Memory Brief\n\n"
                 "## [PINNED] Core Architecture Invariants\n\n"
                 "- **ID:** pin-alpha-arch\n"
                 "- **Importance:** critical\n"
                 "- **Tags:** #architecture #auth\n"
-                "- **Summary:** Token refresh uses a single-flight mutex in `src/auth/client.ts`.\n"
+                "- **Summary:** Token refresh uses a single-flight mutex in `src/auth/client.ts` and builds via `Makefile`.\n"
             )
 
-        # Old turn (Jan 2026) — superseded by Dec 2026 turn
+        # Old turn (Jan 2026) — superseded by Dec 2026 turn; mentions oauth.py for anchored --file negative check
         with open(os.path.join(base, "projects", "alpha", "2026", "01", "2026-01-10.md"), "w", encoding="utf-8") as f:
             f.write(
                 "---\ndate: 2026-01-10\nproject: alpha\n---\n\n"
@@ -80,9 +80,10 @@ def main() -> None:
                 "- **Summary:** Tried naive retry loop for auth refresh without locking.\n"
                 "- **Files Changed:**\n"
                 "  - `src/auth/client.ts` — added naive retry loop.\n"
+                "  - `src/oauth.py` — legacy token helper.\n"
             )
 
-        # Recent active critical turn (Dec 2026) — tests stemming, dash/underscore normalization, --file, supersedes
+        # Recent active critical turn (Dec 2026) — stemming, dash/underscore, --file, camelCase, C++, supersedes
         with open(os.path.join(base, "projects", "alpha", "2026", "12", "2026-12-26.md"), "w", encoding="utf-8") as f:
             f.write(
                 "---\ndate: 2026-12-26\nproject: alpha\n---\n\n"
@@ -93,13 +94,22 @@ def main() -> None:
                 "- **Importance:** critical\n"
                 "- **Supersedes:** alpha-20260110-0900-old1\n"
                 "- **Tags:** #auth #mutex #agent-hub\n"
-                "- **Summary:** Replaced naive retry with single-flight mutex compiled via FTLC.\n"
+                "- **Summary:** Replaced naive retry with single-flight mutex compiled via C++ FTLC in getProjectBrief.\n"
                 "- **Files Changed:**\n"
                 "  - `src/auth/client.ts` — replaced retry with mutex.\n"
                 "  - `mcp/memory_mcp.py` — wired MCP bridge.\n"
+                "  - `Makefile` — updated C++ build target.\n"
+                "\n"
+                "## [14:30] (claude) Inline superseded experimental turn\n\n"
+                "- **ID:** alpha-20261226-1430-supinline\n"
+                "- **Timestamp:** 2026-12-26T14:30:00+00:00\n"
+                "- **Agent:** claude\n"
+                "- **Status:** superseded\n"
+                "- **Tags:** #experiment\n"
+                "- **Summary:** Experimental single retry before flight check with mutex fallback.\n"
             )
 
-        # Digest covering alpha-20261226-1400-new2 — tests primary-first digest deduplication
+        # Digest covering alpha-20261226-1400-new2 — primary-first digest deduplication
         with open(os.path.join(base, "projects", "alpha", "2026", "12", "_DIGEST_2026-12.md"), "w", encoding="utf-8") as f:
             f.write(
                 "---\ndate: 2026-12-26\nproject: alpha\ntier: digest\n---\n\n"
@@ -111,7 +121,7 @@ def main() -> None:
                 "- **Summary:** Monthly rollup: replaced naive retry with single-flight mutex compiled via FTLC.\n"
             )
 
-        # Unicode + fenced ## heading guard
+        # Unicode + fenced ## heading guard (4-backtick fence containing 3-backtick inner block!)
         with open(os.path.join(base, "projects", "beta", "2026", "12", "2026-12-24.md"), "w", encoding="utf-8") as f:
             f.write(
                 "---\ndate: 2026-12-24\nproject: beta\n---\n\n"
@@ -121,7 +131,7 @@ def main() -> None:
                 "- **Agent:** grok\n"
                 "- **Tags:** #webgl #shaders\n"
                 "- **Summary:** Fragment shader hot reload with 日本語テスト 🚀.\n"
-                "```markdown\n## Not A Real Section\nFenced content stays attached.\n```\n"
+                "````markdown\n```\n## Not A Real Section\n```\nFenced content stays attached.\n````\n"
             )
 
         # UTF-8 BOM + CRLF file
@@ -143,13 +153,14 @@ def main() -> None:
         with open(os.path.join(base, "_TEMPLATE.md"), "w", encoding="utf-8") as f:
             f.write("# Template\nTemplate sentinel_template_word should be ignored by default.\n")
 
-        # 1. Cold build + stats
+        # 1. Cold build + stats (includes projects list & index_persisted)
         rc, out, err = run_ms(base, idx_dir, "--stats", "--format", "json")
         assert_true(rc == 0, f"Stats exit 0 (err={err})")
         st = json.loads(out)
-        assert_true(st["index_status"] == "rebuilt", f"Cold index rebuilt ({st['index_status']})")
-        assert_true(st["files"] == 6 and st["docs"] == 6, f"Indexed 6 files / 6 docs ({st['files']}/{st['docs']})")
-        assert_true(st["briefs"] == 1 and st["digests"] == 1 and st["superseded_docs"] == 1, f"Counts exact: {st}")
+        assert_true(st["index_status"] == "rebuilt" and st["index_persisted"] is True, f"Cold index rebuilt & persisted ({st})")
+        assert_true(st["files"] == 6 and st["docs"] == 7, f"Indexed 6 files / 7 docs ({st['files']}/{st['docs']})")
+        assert_true(st["briefs"] == 1 and st["digests"] == 1 and st["superseded_docs"] == 2, f"Counts exact: {st}")
+        assert_true(sorted(st["projects"]) == ["alpha", "beta", "global"], f"Stats listed projects: {st['projects']}")
 
         # 2. Stemming + --sync none + primary-first digest dedup
         rc, out, _ = run_ms(base, idx_dir, "compiling", "--mode", "index", "--sync", "none", "--format", "json")
@@ -186,7 +197,16 @@ def main() -> None:
             f"Phrase + OR + exclude exact: {ids_bool}",
         )
 
-        # 6. Decay + supersession ranking + --active-only
+        # 6. OR-branch phrase fallback: failed phrase branch MUST NOT discard a valid OR branch!
+        rc, out, _ = run_ms(base, idx_dir, '"single flight" OR mutex', "--project", "alpha", "--mode", "index", "--format", "json")
+        d = json.loads(out)
+        ids_or = [r["id"] for r in d["results"]]
+        assert_true(
+            rc == 0 and "alpha-20261226-1430-supinline" in ids_or and "alpha-20261226-1400-new2" in ids_or,
+            f"OR branch phrase verification preserved valid OR fallback matches: {ids_or}",
+        )
+
+        # 7. Decay + supersession ranking + --active-only
         rc, out, _ = run_ms(base, idx_dir, "auth", "--project", "alpha", "--mode", "index", "--format", "json")
         d = json.loads(out)
         ids = [r["id"] for r in d["results"]]
@@ -195,32 +215,80 @@ def main() -> None:
         rc, out, _ = run_ms(base, idx_dir, "auth", "--project", "alpha", "--active-only", "--mode", "index", "--format", "json")
         assert_true("alpha-20260110-0900-old1" not in [r["id"] for r in json.loads(out)["results"]], "--active-only excluded superseded")
 
-        # 7. --file path lookup (primary turns not swallowed by newer digest)
+        # 8. Path-boundary --file lookup + extensionless Makefile + zero false positives
         rc, out, _ = run_ms(base, idx_dir, "--file", "memory_mcp.py", "--mode", "index", "--format", "json")
         d = json.loads(out)
-        assert_true(d["total_matches"] == 1 and d["results"][0]["id"] == "alpha-20261226-1400-new2", "--file lookup exact")
+        assert_true(d["total_matches"] == 1 and d["results"][0]["id"] == "alpha-20261226-1400-new2", "--file memory_mcp.py exact")
+        rc, out, _ = run_ms(base, idx_dir, "--file", "auth.py", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 0, "--file auth.py did NOT false-match oauth.py")
+        rc, out, _ = run_ms(base, idx_dir, "--file", "ts", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 0, "--file ts did NOT false-match client.ts")
+        rc, out, _ = run_ms(base, idx_dir, "--file", "Makefile", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 2, "--file Makefile matched extensionless Makefile mentions")
 
-        # 8. Code-fence guard + UTF-8 tight JSON truncation
+        # 9. Exact-token --agent filter (no substring false positives)
+        rc, out, _ = run_ms(base, idx_dir, "--agent", "al", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 0, "--agent al did NOT false-match claude")
+        rc, out, _ = run_ms(base, idx_dir, "--agent", "ex", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 0, "--agent ex did NOT false-match codex")
+        rc, out, _ = run_ms(base, idx_dir, "--agent", "codex", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 2, "--agent codex matched primary + co-authored turns")
+
+        # 10. CamelCase + CJK bigrams + C++ tokenization
+        rc, out, _ = run_ms(base, idx_dir, "project brief", "--project", "alpha", "--mode", "index", "--format", "json")
+        assert_true("alpha-20261226-1400-new2" in [r["id"] for r in json.loads(out)["results"]], "CamelCase getProjectBrief split into project + brief")
+        rc, out, _ = run_ms(base, idx_dir, "日本語", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 1 and json.loads(out)["results"][0]["id"] == "beta-20261224-1800-sh1", "Partial CJK bigram '日本語' matched '日本語テスト'")
+        rc, out, _ = run_ms(base, idx_dir, "c++", "--mode", "index", "--format", "json")
+        assert_true("alpha-20261226-1400-new2" in [r["id"] for r in json.loads(out)["results"]], "Token 'c++' preserved and searchable")
+
+        # 11. Code-fence guard (nested 3-backtick inside 4-backtick) + UTF-8 tight JSON truncation
         rc, out, _ = run_ms(base, idx_dir, "日本語テスト", "--mode", "section", "--format", "json", "--max-chars", "620")
         assert_true(rc == 0 and len(out) <= 620, f"Tight UTF-8 JSON len {len(out)} <= 620")
         d = json.loads(out)
         assert_true(d["truncated"] is True and d["returned"] == 1, "Tight truncation produced valid JSON with 1 trimmed result")
 
-        # 9. UTF-8 BOM + CRLF global lookup & template skip
+        # 12. UTF-8 BOM + CRLF global lookup & template skip
         rc, out, _ = run_ms(base, idx_dir, "symlink", "--project", "global", "--format", "json")
         assert_true(rc == 0 and json.loads(out)["results"][0]["date"] == "2026-11-15", "BOM + CRLF parsed cleanly")
         rc1, out1, _ = run_ms(base, idx_dir, "sentinel_template_word", "--format", "json")
         rc2, out2, _ = run_ms(base, idx_dir, "sentinel_template_word", "--all", "--format", "json")
         assert_true(json.loads(out1)["total_matches"] == 0 and json.loads(out2)["total_matches"] == 1, "_TEMPLATE.md skipped by default, included with --all")
 
-        # 10. Append-only _supersessions.jsonl
+        # 13. Proper JSON _supersessions.jsonl parsing (reason containing \"old_id\" cannot fool parser)
         with open(os.path.join(base, "_supersessions.jsonl"), "w", encoding="utf-8") as f:
-            f.write(json.dumps({"old_id": "beta-20261224-1800-sh1", "new_id": "beta-replacement"}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "reason": 'fixed "old_id": "fake-id" escaping bug',
+                        "old_id": "beta-20261224-1800-sh1",
+                        "new_id": "beta-replacement",
+                    }
+                )
+                + "\n"
+            )
         rc, out, _ = run_ms(base, idx_dir, "日本語テスト", "--mode", "index", "--format", "json")
         d = json.loads(out)
-        assert_true(d["index_status"] == "synced" and d["results"][0]["status"] == "superseded", "_supersessions.jsonl applied")
+        assert_true(d["index_status"] == "synced" and d["results"][0]["status"] == "superseded", "String-aware JSON _supersessions.jsonl parser accurate")
 
-        # 11. Binary corruption auto-recovery (FNV-1a64 checksum)
+        # 14. Inline Status: superseded persists across warm incremental sync!
+        rc, out, _ = run_ms(base, idx_dir, "experimental", "--project", "alpha", "--active-only", "--mode", "index", "--format", "json")
+        assert_true(json.loads(out)["total_matches"] == 0, "Inline Status: superseded preserved across warm sync")
+
+        # 15. Project aliases + --list-projects + --manifest
+        rc, out, _ = run_ms(base, idx_dir, "mutex", "--project", "alpha-repo", "--mode", "index", "--format", "json")
+        assert_true(rc == 0 and json.loads(out)["total_matches"] >= 1, "--project resolved alias 'alpha-repo' -> 'alpha'")
+        rc, out, _ = run_ms(base, idx_dir, "--list-projects", "--sync", "none", "--format", "json")
+        lp = json.loads(out)
+        alpha_proj = [p for p in lp["projects"] if p["slug"] == "alpha"][0]
+        assert_true("alpha-repo" in alpha_proj["aliases"] and alpha_proj["pin_count"] == 1, f"--list-projects accurate: {alpha_proj}")
+        rc, out, _ = run_ms(base, idx_dir, "--manifest", "--project", "alpha-repo", "--sync", "none", "--format", "json")
+        mf = json.loads(out)
+        assert_true(mf["has_memory"] is True and mf["project"] == "alpha" and "Core Architecture Invariants" in mf["manifest_text"], f"--manifest populated: {mf}")
+        rc, out_empty, _ = run_ms(base, idx_dir, "--manifest", "--project", "nonexistent", "--sync", "none", "--format", "text")
+        assert_true(rc == 0 and out_empty == "", "--manifest emits 0 bytes in text mode when project has no memories")
+
+        # 16. Binary corruption auto-recovery (FNV-1a64 checksum)
         idx_files = [f for f in os.listdir(idx_dir) if f.endswith(".bin")]
         assert_true(len(idx_files) >= 1, "Binary index file created")
         idx_file_host = os.path.join(idx_dir, idx_files[0])
@@ -233,7 +301,10 @@ def main() -> None:
         d = json.loads(out)
         assert_true(rc == 0 and d["index_status"] == "rebuilt" and d["total_matches"] >= 1, "Corrupt index detected & auto-rebuilt")
 
-        # 12. Targeted --update-file + live fingerprint fallback on external edit
+        # 17. Targeted --update-file + path traversal rejection + live fingerprint fallback on external edit
+        rc_esc, _, _ = run_ms(base, idx_dir, "--update-file", "../../escape.md")
+        assert_true(rc_esc != 0, "--update-file rejected path traversal escaping root")
+
         extra = os.path.join(base, "projects", "beta", "2026", "12", "2026-12-26.md")
         with open(extra, "w", encoding="utf-8") as f:
             f.write(
@@ -243,13 +314,18 @@ def main() -> None:
                 "- **Summary:** Added unique_token_xyz via --update-file.\n"
             )
         rc, out, _ = run_ms(base, idx_dir, "--update-file", "projects/beta/2026/12/2026-12-26.md")
-        assert_true(rc == 0 and json.loads(out)["index_status"] == "updated", "--update-file succeeded")
+        upd = json.loads(out)
+        assert_true(rc == 0 and upd["index_status"] == "updated" and upd["index_persisted"] is True, "--update-file succeeded & persisted")
         with open(extra, "a", encoding="utf-8") as f:
             f.write("- **Extra:** LIVE_MUTATION_SENTINEL\n")
         rc, out, _ = run_ms(base, idx_dir, "unique_token_xyz", "--sync", "none", "--mode", "section", "--format", "json")
         assert_true("LIVE_MUTATION_SENTINEL" in json.loads(out)["results"][0]["section"], "Live fingerprint mismatch re-parsed fresh content")
 
-    print("\nALL 12 ENGINE TEST SUITES PASSED!")
+        # 18. Calendar date validation rejects impossible dates
+        rc_bad_date, _, _ = run_ms(base, idx_dir, "--from", "2026-02-31")
+        assert_true(rc_bad_date != 0, "Impossible calendar date 2026-02-31 rejected")
+
+    print("\nALL 18 ENGINE TEST SUITES PASSED!")
 
 
 if __name__ == "__main__":

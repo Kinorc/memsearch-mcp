@@ -19,6 +19,8 @@ $(TARGET): src/memsearch.cpp
 test: $(TARGET)
 	$(PYTHON) tests/test_engine.py
 	$(PYTHON) tests/test_mcp.py
+	$(PYTHON) tests/test_concurrency.py
+	$(PYTHON) tests/test_hooks.py
 
 clean:
 	rm -f $(TARGET)

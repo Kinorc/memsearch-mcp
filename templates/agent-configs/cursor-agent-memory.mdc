@@ -1,0 +1,12 @@
+---
+description: Shared persistent Markdown memory protocol via memsearch-mcp (action-gated, zero per-turn bloat)
+alwaysApply: true
+---
+
+# Shared Agent Memory (`memsearch-mcp`)
+
+- **Once per project session before editing:** Call `get_project_brief(project="<slug>", recent_turns=3)` (or `list_projects()` if unsure of the slug).
+- **Before editing any file you haven't opened this session:** Call `search_memory(file="<filename>", mode="index", active_only=true, limit=5, max_chars=1200)`. Do **not** skip because the task feels familiar.
+- **Two-stage recall:** Triage with `mode="index"` first; hydrate `mode="snippet"` or `mode="section"` only for the 1–2 winning turns.
+- **After substantive changes:** Call `log_memory(project, agent="cursor", ...)` with exact `files_changed`, `decisions`, and `verification`; use `pin_memory` for durable invariants and `supersede_memory` when replacing outdated turns.
+- Never log secrets, API keys, or raw noisy dumps.
