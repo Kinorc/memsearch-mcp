@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile memsearch (C++23)
+        run: g++ -std=c++23 -Wall -Wextra -Werror -O3 src/memsearch.cpp -o memsearch
+
+      - name: Run engine test suite
+        run: python3 tests/test_engine.py
+
+      - name: Run 7-tool MCP E2E test suite
+        run: python3 tests/test_mcp.py

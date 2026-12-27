@@ -1,0 +1,22 @@
+# Compiled binaries
+/memsearch
+/memsearch.exe
+*.o
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local memory caches & runtime locks
+.cache/
+*.lock
+*.tmp.*
+*.bin
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
