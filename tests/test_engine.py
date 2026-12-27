@@ -289,9 +289,9 @@ def main() -> None:
         assert_true(rc == 0 and out_empty == "", "--manifest emits 0 bytes in text mode when project has no memories")
 
         # 16. Binary corruption auto-recovery (FNV-1a64 checksum)
-        idx_files = [f for f in os.listdir(idx_dir) if f.endswith(".bin")]
-        assert_true(len(idx_files) >= 1, "Binary index file created")
-        idx_file_host = os.path.join(idx_dir, idx_files[0])
+        # Note: test 12 (--all) creates a second .bin cache file; corrupt the exact std index path from --stats!
+        idx_file_host = os.path.join(idx_dir, os.path.basename(st["index_path"]))
+        assert_true(os.path.exists(idx_file_host), f"Standard binary index file exists: {idx_file_host}")
         with open(idx_file_host, "rb") as f:
             raw = bytearray(f.read())
         raw[-5] ^= 0xFF
